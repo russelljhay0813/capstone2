@@ -48,7 +48,11 @@ function RegistrarDashboard() {
   useEffect(() => {
     loadStats();
     const interval = setInterval(loadStats, 30000);
-    return () => clearInterval(interval);
+    window.addEventListener("bwest:registrations-changed", loadStats);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("bwest:registrations-changed", loadStats);
+    };
   }, []);
 
   return (

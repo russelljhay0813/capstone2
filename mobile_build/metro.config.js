@@ -1,4 +1,6 @@
-const { getDefaultConfig } = require('expo/metro-config');
+const { createRequire } = require("node:module");
+const requireConfig = createRequire(__filename);
+const { getDefaultConfig } = requireConfig("expo/metro-config");
 
 const config = getDefaultConfig(__dirname);
 

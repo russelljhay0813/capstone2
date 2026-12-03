@@ -5,28 +5,12 @@ import {
   createUser as apiCreateUser,
   updateUserApi,
   type ActivityLogEntry,
+  type UserAccount as ApiUserAccount,
 } from "./api";
 
 export type UserRole = "admin" | "faculty" | "registrar" | "student";
 
-export interface UserAccount {
-  id: string;
-  userId: string;
-  username: string;
-  email: string;
-  firstName: string;
-  lastName: string;
-  studentId?: string;
-  middleName?: string | null;
-  role: UserRole;
-  status: "active" | "inactive";
-  program?: string;
-  yearLevel?: string;
-  semester?: string;
-  academicYear?: string;
-  createdAt: number;
-  temporaryPassword?: string;
-}
+export type UserAccount = ApiUserAccount;
 
 export interface CreateUserPayload {
   role: UserRole;
