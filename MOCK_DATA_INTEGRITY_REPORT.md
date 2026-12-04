@@ -1,6 +1,6 @@
 # Mock Data Integrity Report
 
-- Audit date: 2026-12-01T16:18:42.905Z
+- Audit date: 2026-12-04T13:43:51.383Z
 - Dataset marker: `[MOCK-DATA:PIAT-SYSTEM-TEST]`
 - Scope: marked mock students and their related mock sections/offerings
 
@@ -10,10 +10,10 @@
 - Student accounts: 180
 - Curriculum records: 223
 - Subject offerings: 891
-- Enrollments: 4286
-- Grades: 3411
+- Enrollments: 4294
+- Grades: 3419
 - Attendance: 2040
-- Academic records: 3337
+- Academic records: 3345
 
 ## Subject Offering Calculation
 
@@ -36,7 +36,7 @@ The expected value is computed as the count of each section's program/year/semes
 - [PASS] Offerings without students: 0
 - [PASS] Students without subjects: 0
 
-Faculty without mock assignments: 0
+Faculty without mock assignments: 2
 Students with no grades: 1
 Pending incomplete students without subjects (expected scenario): 10
 
@@ -53,7 +53,7 @@ Pending incomplete students without subjects (expected scenario): 10
 ## Grade Workflow
 
 - draft: 16
-- finalized: 3371
+- finalized: 3379
 - submitted: 24
 
 ## Breakdown
@@ -66,6 +66,7 @@ Pending incomplete students without subjects (expected scenario): 10
 | Diploma in Hospitality Services and Technology | 1st Year | First Semester | B | 9 | 8.00 | 72 |
 | Diploma in Hospitality Services and Technology | 1st Year | First Semester | C | 8 | 8.00 | 64 |
 | Diploma in Hospitality Services and Technology | 1st Year | First Semester | C | 3 | 8.00 | 24 |
+| Diploma in Hospitality Services and Technology | 1st Year | First Semester | r | 1 | 8.00 | 8 |
 | Diploma in Hospitality Services and Technology | 1st Year | Second Semester | A | 9 | 8.00 | 72 |
 | Diploma in Hospitality Services and Technology | 1st Year | Second Semester | B | 9 | 8.00 | 72 |
 | Diploma in Hospitality Services and Technology | 1st Year | Second Semester | C | 8 | 8.00 | 64 |
@@ -215,25 +216,27 @@ Pending incomplete students without subjects (expected scenario): 10
 
 | Faculty | Assigned mock offerings | Enrolled students | Grades | Attendance |
 |---|---:|---:|---:|---:|
-| Ana Bautista | 41 | 59 | 105 | 0 |
-| Arthur Ocampo | 39 | 17 | 224 | 0 |
-| Benjamin Salazar | 38 | 18 | 246 | 0 |
-| Daniel Tan | 38 | 18 | 240 | 0 |
-| Grace Navarro | 36 | 17 | 216 | 0 |
-| Jennifer Lim | 36 | 16 | 204 | 0 |
-| Jerome Obcemea | 96 | 170 | 248 | 680 |
-| Jhay Villamor | 77 | 156 | 134 | 0 |
-| Jose Reyes | 45 | 96 | 72 | 0 |
-| Justin Gomez | 98 | 170 | 238 | 680 |
-| Katrina Mendoza | 24 | 11 | 139 | 0 |
-| Loraine Cas | 86 | 170 | 208 | 680 |
-| Maria Santos | 80 | 135 | 215 | 0 |
-| Mary Rivera | 30 | 14 | 212 | 0 |
-| Michael Villanueva | 10 | 6 | 60 | 0 |
-| Paolo Mercado | 37 | 18 | 237 | 0 |
-| Ramon Garcia | 17 | 19 | 33 | 0 |
-| Rosalie Dizon | 27 | 11 | 156 | 0 |
-| Sophia Garcia | 36 | 17 | 224 | 0 |
+| Ana Bautista | 47 | 118 | 178 | 100 |
+| Arthur Ocampo | 47 | 104 | 174 | 124 |
+| Benjamin Salazar | 47 | 109 | 176 | 104 |
+| Daniel Tan | 47 | 116 | 179 | 64 |
+| Grace Navarro | 47 | 109 | 181 | 128 |
+| Jennifer Lim | 47 | 112 | 169 | 124 |
+| Jerome Obcemea | 46 | 115 | 182 | 84 |
+| Jhay Villamor | 46 | 104 | 183 | 100 |
+| Jose Reyes | 47 | 112 | 183 | 96 |
+| Justin Gomez | 47 | 115 | 188 | 112 |
+| Katrina Mendoza | 47 | 118 | 205 | 92 |
+| Loraine Cas | 47 | 113 | 177 | 116 |
+| Maria Santos | 47 | 115 | 183 | 160 |
+| Mark Reyes | 0 | 0 | 0 | 0 |
+| Mary Rivera | 47 | 109 | 175 | 136 |
+| Michael Villanueva | 47 | 108 | 182 | 72 |
+| Paolo Mercado | 47 | 107 | 167 | 92 |
+| Ramon Garcia | 47 | 119 | 177 | 120 |
+| Rosalie Dizon | 47 | 105 | 175 | 112 |
+| Sam Basares | 0 | 0 | 0 | 0 |
+| Sophia Garcia | 47 | 112 | 177 | 104 |
 
 ## Interpretation
 

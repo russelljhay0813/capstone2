@@ -866,6 +866,12 @@ export interface AcademicMetadata {
     status: string;
   }>;
   programs: Array<{ id: string; name: string }>;
+  currentContext: {
+    academicYearId: string;
+    academicYear: string;
+    semesterId: string;
+    semester: string;
+  } | null;
 }
 
 export async function fetchAcademicMetadata(): Promise<AcademicMetadata> {
@@ -1206,8 +1212,42 @@ export async function updateUserApi(
 }
 
 // ---------- REPORTS ----------
-export async function fetchReportEnrollment(): Promise<any> {
-  return request<any>("/api/reports/enrollment");
+export type EnrollmentReportStatus = "enrolled" | "dropped" | "completed" | "all";
+
+export interface EnrollmentReportFilters {
+  academicYearId?: string;
+  semesterId?: string;
+  programId?: string;
+  status?: EnrollmentReportStatus;
+}
+
+export interface EnrollmentReport {
+  totalEnrolled: number;
+  subjectEnrollments: number;
+  byProgram: Record<string, number>;
+  byYear: Record<string, number>;
+  bySemester: Record<string, number>;
+  filters: {
+    academicYearId: string;
+    academicYear: string;
+    semesterId: string;
+    semester: string;
+    programId: string;
+    program: string;
+    status: EnrollmentReportStatus;
+  };
+}
+
+export async function fetchReportEnrollment(
+  filters: EnrollmentReportFilters = {},
+): Promise<EnrollmentReport> {
+  const params = new URLSearchParams();
+  if (filters.academicYearId) params.set("academicYearId", filters.academicYearId);
+  if (filters.semesterId) params.set("semesterId", filters.semesterId);
+  if (filters.programId) params.set("programId", filters.programId);
+  if (filters.status) params.set("status", filters.status);
+  const query = params.toString() ? `?${params.toString()}` : "";
+  return request<EnrollmentReport>(`/api/reports/enrollment${query}`);
 }
 
 export async function fetchReportFacultyLoad(): Promise<any[]> {

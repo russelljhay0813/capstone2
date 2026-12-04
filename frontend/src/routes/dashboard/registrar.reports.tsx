@@ -5,13 +5,25 @@ import { FileText, Users, BookOpen, GraduationCap, Download } from "lucide-react
 import { useAuth } from "@/lib/auth-context";
 import { useNavigate } from "@tanstack/react-router";
 import {
+  fetchAcademicMetadata,
   fetchReportEnrollment,
   fetchReportFacultyLoad,
   fetchReportStudents,
   fetchReportCurriculum,
+  type AcademicMetadata,
+  type EnrollmentReport,
+  type EnrollmentReportFilters,
+  type EnrollmentReportStatus,
 } from "@/lib/api";
 
 type ReportType = "enrollment" | "faculty" | "students" | "curriculum";
+
+function enrollmentStudentLabel(status: EnrollmentReportStatus | undefined): string {
+  if (status === "dropped") return "Students with Dropped Enrollments";
+  if (status === "completed") return "Students with Completed Enrollments";
+  if (status === "all") return "Students with Valid Enrollments";
+  return "Enrolled Students";
+}
 
 export const Route = createFileRoute("/dashboard/registrar/reports")({
   component: RegistrarReports,
@@ -21,7 +33,14 @@ function RegistrarReports() {
   const { user, isHydrated } = useAuth();
   const navigate = useNavigate();
   const [reportType, setReportType] = useState<ReportType>("enrollment");
-  const [enrollmentData, setEnrollmentData] = useState<any>(null);
+  const [enrollmentData, setEnrollmentData] = useState<EnrollmentReport | null>(null);
+  const [academicMetadata, setAcademicMetadata] = useState<AcademicMetadata | null>(null);
+  const [enrollmentFilters, setEnrollmentFilters] = useState<EnrollmentReportFilters>({
+    status: "enrolled",
+  });
+  const [metadataReady, setMetadataReady] = useState(false);
+  const [metadataError, setMetadataError] = useState<string | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [facultyData, setFacultyData] = useState<any[]>([]);
   const [studentsData, setStudentsData] = useState<any[]>([]);
   const [curriculumData, setCurriculumData] = useState<any[]>([]);
@@ -35,35 +54,124 @@ function RegistrarReports() {
     }
   }, [canViewReports, isHydrated, navigate, user?.role]);
 
-  const loadReport = async () => {
+  useEffect(() => {
     if (!canViewReports) return;
-    setLoading(true);
-    try {
-      if (reportType === "enrollment") {
-        const data = await fetchReportEnrollment();
-        setEnrollmentData(data);
-      } else if (reportType === "faculty") {
-        const data = await fetchReportFacultyLoad();
-        setFacultyData(data);
-      } else if (reportType === "students") {
-        const data = await fetchReportStudents();
-        setStudentsData(data);
-      } else if (reportType === "curriculum") {
-        const data = await fetchReportCurriculum();
-        setCurriculumData(data);
-      }
-    } catch {
-      // silent
-    } finally {
-      setLoading(false);
-    }
-  };
+    let cancelled = false;
+    fetchAcademicMetadata()
+      .then((metadata) => {
+        if (cancelled) return;
+        setAcademicMetadata(metadata);
+        const currentContext = metadata.currentContext;
+        if (currentContext) {
+          setEnrollmentFilters((current) => ({
+            ...current,
+            academicYearId: currentContext.academicYearId,
+            semesterId: currentContext.semesterId,
+          }));
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setMetadataError(
+            error instanceof Error ? error.message : "Unable to load academic filters.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setMetadataReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canViewReports]);
 
   useEffect(() => {
-    loadReport();
+    if (!canViewReports || !metadataReady || reportType !== "enrollment") return;
+    let cancelled = false;
+    setLoading(true);
+    setReportError(null);
+    fetchReportEnrollment(enrollmentFilters)
+      .then((data) => {
+        if (!cancelled) setEnrollmentData(data);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setReportError(
+            error instanceof Error ? error.message : "Unable to load the enrollment report.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canViewReports, metadataReady, reportType, enrollmentFilters]);
+
+  useEffect(() => {
+    if (!canViewReports || reportType === "enrollment") return;
+    let cancelled = false;
+    setLoading(true);
+    setReportError(null);
+    const loadReport = async () => {
+      if (reportType === "faculty") {
+        const data = await fetchReportFacultyLoad();
+        if (!cancelled) setFacultyData(data);
+      } else if (reportType === "students") {
+        const data = await fetchReportStudents();
+        if (!cancelled) setStudentsData(data);
+      } else if (reportType === "curriculum") {
+        const data = await fetchReportCurriculum();
+        if (!cancelled) setCurriculumData(data);
+      }
+    };
+    loadReport()
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setReportError(error instanceof Error ? error.message : "Unable to load this report.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [canViewReports, reportType]);
 
   if (!isHydrated || !canViewReports) return null;
+
+  const filteredSemesters =
+    enrollmentFilters.academicYearId && enrollmentFilters.academicYearId !== "all"
+      ? (academicMetadata?.semesters.filter(
+          (semester) => semester.academicYearId === enrollmentFilters.academicYearId,
+        ) ?? [])
+      : (academicMetadata?.semesters ?? []);
+
+  const handleAcademicYearChange = (academicYearId: string) => {
+    setEnrollmentFilters((current) => {
+      if (!academicYearId) {
+        return {
+          ...current,
+          academicYearId: academicMetadata?.currentContext?.academicYearId ?? "",
+          semesterId: academicMetadata?.currentContext?.semesterId ?? "",
+        };
+      }
+      let semesterId = current.semesterId;
+      if (academicYearId === "all") {
+        semesterId = "all";
+      } else if (semesterId && semesterId !== "all") {
+        const selectedSemester = academicMetadata?.semesters.find(
+          (semester) => semester.id === semesterId,
+        );
+        if (selectedSemester && selectedSemester.academicYearId !== academicYearId) {
+          semesterId = "all";
+        }
+      }
+      return { ...current, academicYearId, semesterId };
+    });
+  };
 
   const handleExport = () => {
     const csvEscape = (value: unknown): string => {
@@ -88,7 +196,8 @@ function RegistrarReports() {
       Object.entries(enrollmentData.bySemester || {}).forEach(
         ([k, v]) => (csv += `${csvEscape(k)},${csvEscape(v)}\n`),
       );
-      csv += `\nTotal Enrolled,${csvEscape(enrollmentData.totalEnrolled || 0)}\n`;
+      csv += `\n${csvEscape(enrollmentStudentLabel(enrollmentData.filters.status))},${csvEscape(enrollmentData.totalEnrolled)}\n`;
+      csv += `Subject Enrollments,${csvEscape(enrollmentData.subjectEnrollments)}\n`;
     } else if (reportType === "faculty") {
       csv = "Faculty ID,Name,Subjects,Units\n";
       facultyData.forEach(
@@ -116,6 +225,101 @@ function RegistrarReports() {
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  const enrollmentFilterControls = (
+    <div className="rounded-xl border bg-card p-5 shadow-sm">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground">
+          Academic year
+          <select
+            aria-label="Academic year"
+            value={enrollmentFilters.academicYearId ?? ""}
+            onChange={(event) => handleAcademicYearChange(event.target.value)}
+            className="rounded-md border bg-background px-3 py-2 text-sm text-foreground"
+          >
+            <option value="">Use current academic context</option>
+            <option value="all">All academic years</option>
+            {academicMetadata?.years.map((year) => (
+              <option key={year.id} value={year.id}>
+                {year.code}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground">
+          Semester
+          <select
+            aria-label="Semester"
+            value={enrollmentFilters.semesterId ?? ""}
+            onChange={(event) =>
+              setEnrollmentFilters((current) => ({
+                ...current,
+                semesterId: event.target.value,
+              }))
+            }
+            className="rounded-md border bg-background px-3 py-2 text-sm text-foreground"
+          >
+            <option value="">
+              {enrollmentFilters.academicYearId && enrollmentFilters.academicYearId !== "all"
+                ? "All semesters in academic year"
+                : "Use current academic context"}
+            </option>
+            <option value="all">All semesters</option>
+            {filteredSemesters.map((semester) => (
+              <option key={semester.id} value={semester.id}>
+                {semester.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground">
+          Program
+          <select
+            aria-label="Program"
+            value={enrollmentFilters.programId ?? ""}
+            onChange={(event) =>
+              setEnrollmentFilters((current) => ({
+                ...current,
+                programId: event.target.value,
+              }))
+            }
+            className="rounded-md border bg-background px-3 py-2 text-sm text-foreground"
+          >
+            <option value="">All programs</option>
+            {academicMetadata?.programs.map((program) => (
+              <option key={program.id} value={program.id}>
+                {program.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground">
+          Enrollment status
+          <select
+            aria-label="Enrollment status"
+            value={enrollmentFilters.status ?? "enrolled"}
+            onChange={(event) => {
+              const status = event.target.value;
+              if (
+                status === "enrolled" ||
+                status === "dropped" ||
+                status === "completed" ||
+                status === "all"
+              ) {
+                setEnrollmentFilters((current) => ({ ...current, status }));
+              }
+            }}
+            className="rounded-md border bg-background px-3 py-2 text-sm text-foreground"
+          >
+            <option value="enrolled">Enrolled</option>
+            <option value="dropped">Dropped</option>
+            <option value="completed">Completed</option>
+            <option value="all">All valid statuses</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  );
 
   const reports = [
     {
@@ -183,6 +387,14 @@ function RegistrarReports() {
         </button>
       </div>
 
+      {(metadataError || reportError) && (
+        <p className="text-sm text-destructive" role="alert">
+          {reportError ?? metadataError}
+        </p>
+      )}
+
+      {reportType === "enrollment" && enrollmentFilterControls}
+
       {loading ? (
         <p className="text-sm text-muted-foreground">Loading report...</p>
       ) : reportType === "enrollment" && enrollmentData ? (
@@ -222,12 +434,23 @@ function RegistrarReports() {
               ))}
             </div>
           </div>
-          <div className="mt-4 pt-4 border-t">
+          <div className="mt-4 grid gap-3 border-t pt-4 sm:grid-cols-2">
             <p className="text-xs text-muted-foreground">
-              Total Enrolled:{" "}
-              <span className="font-bold text-foreground">{enrollmentData.totalEnrolled || 0}</span>
+              {enrollmentStudentLabel(enrollmentData.filters.status)}:{" "}
+              <span className="font-bold text-foreground">{enrollmentData.totalEnrolled}</span>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Subject Enrollments:{" "}
+              <span className="font-bold text-foreground">{enrollmentData.subjectEnrollments}</span>
             </p>
           </div>
+        </div>
+      ) : reportType === "enrollment" ? (
+        <div className="rounded-xl border border-dashed bg-card p-10 text-center">
+          <FileText className="mx-auto h-8 w-8 text-muted-foreground" />
+          <p className="mt-2 text-sm text-muted-foreground">
+            No enrollment records match the selected filters.
+          </p>
         </div>
       ) : reportType === "faculty" && facultyData.length > 0 ? (
         <div className="rounded-xl border bg-card shadow-sm overflow-hidden">

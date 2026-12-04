@@ -3,7 +3,7 @@ import express from "express";
 import cors from "cors";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
-import { openDb, initDb, run, all, get, withTransaction } from "./db.js";
+import { openDb, initDb, run, all, get, withTransaction, checkDbHealth, closeDb } from "./db.js";
 import { normalizeStudentPayload, normalizeUserPayload } from "./students/normalize.js";
 import {
   getSemesterSequence,
@@ -12,12 +12,13 @@ import {
 } from "./enrollment/reenrollment.js";
 import { resolveAutoApprovalStatus, validateRegistrationPayload } from "./registration/workflow.js";
 import { resolveRequestIdentity } from "./auth/identity.js";
+import { hashPassword, verifyPassword } from "./password-auth.js";
 import { buildAttendanceRecordPayload } from "./attendance/record.js";
 import { buildGradeFinalizationQuery } from "./grades/finalization.js";
 import { registerFacultyEvaluationRoutes } from "./faculty-evaluations.js";
 
 const app = express();
-const PORT = process.env.PORT || 4000;
+const PORT = Number(process.env.PORT || 4000);
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = 8;
 const JWT_SECRET = String(process.env.JWT_SECRET || "").trim();
@@ -256,7 +257,18 @@ app.use(cors());
 app.use(express.json());
 
 const db = await openDb({ readOnly: READ_ONLY_MODE });
-if (!READ_ONLY_MODE) await initDb(db);
+await checkDbHealth(db);
+if (db.driver === "postgres" || !READ_ONLY_MODE) await initDb(db);
+
+app.get("/health", async (_req, res) => {
+  try {
+    await checkDbHealth(db);
+    res.json({ status: "ok" });
+  } catch (error) {
+    console.error("Database health check failed.", error?.code || "unknown");
+    res.status(503).json({ status: "error" });
+  }
+});
 
 function sendError(res, status, message, details = null) {
   return res.status(status).json({ error: message, ...(details ? { details } : {}) });
@@ -761,36 +773,6 @@ function requireSelfOrRole(resourceParamName, ...allowedRoles) {
 }
 
 registerFacultyEvaluationRoutes(app, db, { requireRole });
-
-function safeCompare(a, b) {
-  const left = Buffer.from(String(a));
-  const right = Buffer.from(String(b));
-  if (left.length !== right.length) return false;
-  return crypto.timingSafeEqual(left, right);
-}
-
-function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(String(password), salt, 64).toString("hex");
-  return `scrypt$${salt}$${derived}`;
-}
-
-function verifyPassword(password, storedPassword) {
-  if (!password || !storedPassword) return false;
-  const stored = String(storedPassword);
-  if (!stored.startsWith("scrypt$")) {
-    return safeCompare(password, stored);
-  }
-
-  const [, salt, expectedHash] = stored.split("$");
-  if (!salt || !expectedHash) return false;
-
-  const derived = crypto.scryptSync(String(password), salt, 64).toString("hex");
-  const expected = Buffer.from(expectedHash, "hex");
-  const actual = Buffer.from(derived, "hex");
-  if (expected.length !== actual.length) return false;
-  return crypto.timingSafeEqual(expected, actual);
-}
 
 function formatRegistrationValidationMessage(field) {
   const labels = { region: "Region" };
@@ -3950,8 +3932,8 @@ app.get("/api/users", requireRole("admin", "registrar"), async (req, res) => {
      LEFT JOIN programs applicationProgram ON applicationProgram.id = application.programId
      LEFT JOIN academicYears applicationYear ON applicationYear.id = application.academicYearId
      LEFT JOIN semesters applicationSemester ON applicationSemester.id = application.semesterId
-     WHERE (? IS NULL OR u.role = ?)
-     ORDER BY u.lastName COLLATE NOCASE, u.firstName COLLATE NOCASE, u.id`,
+     WHERE (CAST(? AS TEXT) IS NULL OR u.role = ?)
+     ORDER BY LOWER(u.lastName), LOWER(u.firstName), u.id`,
     [
       currentContext?.academicYear.id ?? null,
       currentContext?.semester.id ?? null,
@@ -4398,11 +4380,20 @@ app.get("/api/meta/academic-structure", async (_req, res) => {
     db,
     "SELECT id, name, description, status FROM programs WHERE status = 'active' ORDER BY name",
   );
+  const currentContext = await getCurrentAcademicContext();
   res.json({
     years,
     yearLevels: ["1st Year", "2nd Year", "3rd Year", "4th Year"],
     semesters,
     programs,
+    currentContext: currentContext
+      ? {
+          academicYearId: currentContext.academicYear.id,
+          academicYear: currentContext.academicYear.code,
+          semesterId: currentContext.semester.id,
+          semester: currentContext.semester.name,
+        }
+      : null,
   });
 });
 
@@ -4731,32 +4722,162 @@ app.get("/api/dashboard/analytics", requireJwtRole("admin"), async (_req, res) =
 // ---------------------------------------------------------------------
 // REPORTS
 // ---------------------------------------------------------------------
-app.get("/api/reports/enrollment", requireJwtRole("admin", "registrar"), async (_req, res) => {
-  const enrollments = await all(
-    db,
-    `SELECT e.studentId, p.name AS program, sec.yearLevel, sem.name AS semester
-     FROM enrollments e
-     JOIN subjectOfferings o ON o.id = e.subjectOfferingId
-     LEFT JOIN sections sec ON sec.id = o.sectionId
-     LEFT JOIN programs p ON p.id = sec.programId
-     LEFT JOIN semesters sem ON sem.id = o.semesterId
-     WHERE e.status = 'enrolled'`,
-  );
-  const report = {
-    totalEnrolled: enrollments.length,
-    byProgram: {},
-    byYear: {},
-    bySemester: {},
+app.get("/api/reports/enrollment", requireJwtRole("admin", "registrar"), async (req, res) => {
+  const readFilter = (key) => {
+    const value = req.query[key];
+    if (value === undefined) return { value: undefined, valid: true };
+    if (typeof value !== "string" || !value.trim()) return { value: undefined, valid: false };
+    return { value: value.trim(), valid: true };
   };
-  for (const e of enrollments) {
-    const program = e.program || "Unassigned";
-    const year = e.yearLevel || "Unknown";
-    const semester = e.semester || "Unknown";
-    report.byProgram[program] = (report.byProgram[program] || 0) + 1;
-    report.byYear[year] = (report.byYear[year] || 0) + 1;
-    report.bySemester[semester] = (report.bySemester[semester] || 0) + 1;
+  const academicYearFilter = readFilter("academicYearId");
+  const semesterFilter = readFilter("semesterId");
+  const programFilter = readFilter("programId");
+  const statusFilter = readFilter("status");
+  if (
+    !academicYearFilter.valid ||
+    !semesterFilter.valid ||
+    !programFilter.valid ||
+    !statusFilter.valid
+  ) {
+    return res.status(400).json({ error: "Report filters must be single, non-empty values." });
   }
-  res.json(report);
+
+  const validStatuses = ["enrolled", "dropped", "completed"];
+  const status = statusFilter.value ?? "enrolled";
+  if (status !== "all" && !validStatuses.includes(status)) {
+    return res.status(400).json({ error: "Invalid enrollment status filter." });
+  }
+
+  let academicYear;
+  let semester;
+  const hasAcademicFilters =
+    academicYearFilter.value !== undefined || semesterFilter.value !== undefined;
+  if (!hasAcademicFilters) {
+    const currentContext = await getCurrentAcademicContext();
+    if (!currentContext) {
+      return res.status(400).json({
+        error: "Select an academic year and semester; no current academic context is configured.",
+      });
+    }
+    academicYear = currentContext.academicYear;
+    semester = currentContext.semester;
+  } else {
+    if (academicYearFilter.value && academicYearFilter.value !== "all") {
+      academicYear = await get(db, "SELECT id, code FROM academicYears WHERE id = ?", [
+        academicYearFilter.value,
+      ]);
+      if (!academicYear) return res.status(400).json({ error: "Academic year not found." });
+    }
+
+    if (semesterFilter.value && semesterFilter.value !== "all") {
+      semester = await get(db, "SELECT id, name, academicYearId FROM semesters WHERE id = ?", [
+        semesterFilter.value,
+      ]);
+      if (!semester) return res.status(400).json({ error: "Semester not found." });
+      if (academicYear && semester.academicYearId !== academicYear.id) {
+        return res.status(400).json({
+          error: "The selected semester does not belong to the selected academic year.",
+        });
+      }
+    }
+  }
+
+  let program;
+  if (programFilter.value && programFilter.value !== "all") {
+    program = await get(db, "SELECT id, name FROM programs WHERE id = ? AND status = 'active'", [
+      programFilter.value,
+    ]);
+    if (!program) return res.status(400).json({ error: "Program not found." });
+  }
+
+  const conditions = [
+    "e.status IN ('enrolled', 'dropped', 'completed')",
+    "s.status IN ('approved', 'active')",
+    "u.role = 'student'",
+    "u.status = 'active'",
+  ];
+  const params = [];
+  if (status !== "all") {
+    conditions.push("e.status = ?");
+    params.push(status);
+  }
+  if (academicYear) {
+    conditions.push("o.academicYearId = ?");
+    params.push(academicYear.id);
+  }
+  if (semester) {
+    conditions.push("o.semesterId = ?");
+    params.push(semester.id);
+  }
+  if (program) {
+    conditions.push("sec.programId = ?");
+    params.push(program.id);
+  }
+
+  const filteredEnrollmentFrom = `FROM enrollments e
+    JOIN students s ON s.id = e.studentId
+    JOIN users u ON u.id = s.userId
+    JOIN subjectOfferings o ON o.id = e.subjectOfferingId
+    JOIN academicYears ay ON ay.id = o.academicYearId
+    JOIN semesters sem ON sem.id = o.semesterId
+    LEFT JOIN sections sec ON sec.id = o.sectionId
+    LEFT JOIN programs p ON p.id = sec.programId
+    WHERE ${conditions.join(" AND ")}`;
+  const [totals, byProgram, byYear, bySemester] = await Promise.all([
+    get(
+      db,
+      `SELECT COUNT(DISTINCT e.studentId) AS totalEnrolled,
+              COUNT(DISTINCT e.id) AS subjectEnrollments
+       ${filteredEnrollmentFrom}`,
+      params,
+    ),
+    all(
+      db,
+      `SELECT COALESCE(p.name, 'Unassigned') AS label,
+              COUNT(DISTINCT e.studentId) AS count
+       ${filteredEnrollmentFrom}
+       GROUP BY COALESCE(p.name, 'Unassigned')
+       ORDER BY label`,
+      params,
+    ),
+    all(
+      db,
+      `SELECT COALESCE(sec.yearLevel, 'Unknown') AS label,
+              COUNT(DISTINCT e.studentId) AS count
+       ${filteredEnrollmentFrom}
+       GROUP BY COALESCE(sec.yearLevel, 'Unknown')
+       ORDER BY label`,
+      params,
+    ),
+    all(
+      db,
+      `SELECT ay.code || ' / ' || sem.name AS label,
+              COUNT(DISTINCT e.studentId) AS count
+       ${filteredEnrollmentFrom}
+       GROUP BY ay.code, sem.name
+       ORDER BY ay.code, sem.name`,
+      params,
+    ),
+  ]);
+  const countMap = (rows) =>
+    Object.fromEntries(rows.map(({ label, count }) => [label, Number(count || 0)]));
+
+  res.json({
+    totalEnrolled: Number(totals?.totalEnrolled || 0),
+    subjectEnrollments: Number(totals?.subjectEnrollments || 0),
+    byProgram: countMap(byProgram),
+    byYear: countMap(byYear),
+    bySemester: countMap(bySemester),
+    filters: {
+      academicYearId: academicYear?.id ?? "all",
+      academicYear: academicYear?.code ?? "All academic years",
+      semesterId: semester?.id ?? "all",
+      semester: semester?.name ?? "All semesters",
+      programId: program?.id ?? "all",
+      program: program?.name ?? "All programs",
+      status,
+    },
+  });
 });
 
 app.get("/api/reports/faculty-load", requireJwtRole("admin", "registrar"), async (_req, res) => {
@@ -4944,9 +5065,11 @@ app.post(
 // ---------------------------------------------------------------------
 // START SERVER
 // ---------------------------------------------------------------------
+let server;
+
 function startServer(port) {
   const host = READ_ONLY_MODE ? "127.0.0.1" : undefined;
-  const server = app.listen(port, host, () => {
+  server = app.listen(port, host, () => {
     console.log(`PIAT backend listening on http://${host || "localhost"}:${port}`);
   });
 
@@ -4956,10 +5079,38 @@ function startServer(port) {
       console.warn(`Port ${port} is in use, trying ${nextPort}...`);
       startServer(nextPort);
     } else {
-      console.error(err);
-      process.exit(1);
+      console.error("Failed to start the PIAT backend server.", err.code || "unknown");
+      process.exitCode = 1;
+      void closeDb(db).catch(() => {
+        console.error("Failed to close the database pool after a server startup error.");
+      });
     }
   });
+  return server;
 }
 
 startServer(PORT);
+
+let shutdownPromise;
+async function shutdown(signal) {
+  if (!shutdownPromise) {
+    shutdownPromise = (async () => {
+      console.log(`Received ${signal}; shutting down PIAT backend.`);
+      if (server?.listening) {
+        await new Promise((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
+      await closeDb(db);
+    })();
+  }
+  try {
+    await shutdownPromise;
+  } catch (error) {
+    console.error("PIAT backend shutdown was incomplete.", error?.code || "unknown");
+    process.exitCode = 1;
+  }
+}
+
+process.once("SIGINT", () => void shutdown("SIGINT"));
+process.once("SIGTERM", () => void shutdown("SIGTERM"));

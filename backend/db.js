@@ -3,13 +3,34 @@ import crypto from "crypto";
 import { existsSync } from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import pg from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { FACULTY_EVALUATION_QUESTIONNAIRE } from "./faculty-evaluation-questionnaire.js";
+import { preparePostgresSql } from "./postgres-sql.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const databasePath = path.resolve(__dirname, "..", "database", "piat.db");
 const legacyDatabasePath = path.join(__dirname, "piat.db");
 const DB_PATH =
   process.env.PIAT_DB_PATH || (existsSync(legacyDatabasePath) ? legacyDatabasePath : databasePath);
+const { Pool, types } = pg;
+const transactionContext = new AsyncLocalStorage();
+
+types.setTypeParser(20, (value) => {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : value;
+});
+types.setTypeParser(1700, (value) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : value;
+});
+
+class PostgresDatabase {
+  constructor(pool) {
+    this.driver = "postgres";
+    this.pool = pool;
+  }
+}
 
 function hashSeedPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -20,6 +41,21 @@ function hashSeedPassword(password) {
 // Database helper functions
 // ---------------------------------------------------------------------
 export function openDb({ readOnly = false } = {}) {
+  const databaseUrl = String(process.env.DATABASE_URL || "").trim();
+  if (databaseUrl && !process.env.PIAT_DB_PATH) {
+    const pool = new Pool({
+      connectionString: databaseUrl,
+      max: 10,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30000,
+      ...(readOnly ? { options: "-c default_transaction_read_only=on" } : {}),
+    });
+    pool.on("error", (error) => {
+      console.error("Unexpected error from an idle PostgreSQL client.", error.code || "unknown");
+    });
+    return new PostgresDatabase(pool);
+  }
+
   return new Promise((resolve, reject) => {
     const flags = readOnly ? sqlite3.OPEN_READONLY : sqlite3.OPEN_READWRITE | sqlite3.OPEN_CREATE;
     const db = new sqlite3.Database(DB_PATH, flags, (err) => {
@@ -29,7 +65,24 @@ export function openDb({ readOnly = false } = {}) {
   });
 }
 
-export function run(db, sql, params = []) {
+function postgresTarget(db) {
+  if (!(db instanceof PostgresDatabase)) return null;
+  const context = transactionContext.getStore();
+  return context?.database === db ? context.client : db.pool;
+}
+
+export async function run(db, sql, params = []) {
+  const target = postgresTarget(db);
+  if (target) {
+    const result = await target.query(preparePostgresSql(sql), params);
+    return {
+      changes: result.rowCount ?? 0,
+      lastID: result.rows[0]?.id,
+      rowCount: result.rowCount ?? 0,
+      rows: result.rows,
+    };
+  }
+
   return new Promise((resolve, reject) => {
     db.run(sql, params, function (err) {
       if (err) reject(err);
@@ -38,7 +91,10 @@ export function run(db, sql, params = []) {
   });
 }
 
-export function all(db, sql, params = []) {
+export async function all(db, sql, params = []) {
+  const target = postgresTarget(db);
+  if (target) return (await target.query(preparePostgresSql(sql), params)).rows;
+
   return new Promise((resolve, reject) => {
     db.all(sql, params, (err, rows) => {
       if (err) reject(err);
@@ -47,7 +103,10 @@ export function all(db, sql, params = []) {
   });
 }
 
-export function get(db, sql, params = []) {
+export async function get(db, sql, params = []) {
+  const target = postgresTarget(db);
+  if (target) return (await target.query(preparePostgresSql(sql), params)).rows[0];
+
   return new Promise((resolve, reject) => {
     db.get(sql, params, (err, row) => {
       if (err) reject(err);
@@ -56,7 +115,63 @@ export function get(db, sql, params = []) {
   });
 }
 
-export function withTransaction(db, callback) {
+export async function withTransaction(db, callback) {
+  if (db instanceof PostgresDatabase) {
+    const currentContext = transactionContext.getStore();
+    if (currentContext?.database === db) {
+      const savepoint = `piat_savepoint_${++currentContext.savepointCounter}`;
+      await currentContext.client.query(`SAVEPOINT ${savepoint}`);
+      try {
+        const result = await callback();
+        await currentContext.client.query(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (error) {
+        try {
+          await currentContext.client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          await currentContext.client.query(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [error, rollbackError],
+            "The nested database transaction failed and its rollback also failed.",
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+    }
+
+    const client = await db.pool.connect();
+    let transactionStarted = false;
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+      return await transactionContext.run(
+        { database: db, client, savepointCounter: 0 },
+        async () => {
+          const result = await callback();
+          await client.query("COMMIT");
+          transactionStarted = false;
+          return result;
+        },
+      );
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [error, rollbackError],
+            "The database transaction failed and rollback also failed.",
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   return new Promise((resolve, reject) => {
     db.serialize(async () => {
       try {
@@ -65,11 +180,87 @@ export function withTransaction(db, callback) {
         await run(db, "COMMIT");
         resolve(result);
       } catch (error) {
-        await run(db, "ROLLBACK").catch(() => {});
+        try {
+          await run(db, "ROLLBACK");
+        } catch (rollbackError) {
+          reject(
+            new AggregateError(
+              [error, rollbackError],
+              "The SQLite transaction failed and rollback also failed.",
+              { cause: error },
+            ),
+          );
+          return;
+        }
         reject(error);
       }
     });
   });
+}
+
+export async function checkDbHealth(db) {
+  const result = await get(db, "SELECT 1 AS ok");
+  if (Number(result?.ok) !== 1)
+    throw new Error("Database health check returned an unexpected result.");
+  return true;
+}
+
+export async function assertPostgresSchema(db) {
+  if (!(db instanceof PostgresDatabase)) {
+    throw new TypeError("PostgreSQL schema checks require a PostgreSQL database connection.");
+  }
+  await checkDbHealth(db);
+
+  const tableCount = Number(
+    (
+      await get(
+        db,
+        `SELECT COUNT(*) AS count
+       FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+      )
+    )?.count,
+  );
+  if (tableCount < 29) {
+    throw new Error(
+      `PostgreSQL schema is incomplete (${tableCount}/29 tables). Apply database/postgres/schema.sql before starting the backend.`,
+    );
+  }
+
+  const ratingCheckCount = Number(
+    (
+      await get(
+        db,
+        `SELECT COUNT(*) AS count
+       FROM pg_constraint
+       WHERE connamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public')
+         AND conrelid = 'public."evaluation_period_questions"'::regclass
+         AND contype = 'c'
+         AND pg_get_constraintdef(oid) LIKE '%questionType%'`,
+      )
+    )?.count,
+  );
+  if (ratingCheckCount !== 1) {
+    throw new Error(
+      "PostgreSQL schema is missing the approved rating-only questionType constraint.",
+    );
+  }
+  return true;
+}
+
+export async function closeDb(db) {
+  if (db instanceof PostgresDatabase) {
+    await db.pool.end();
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    db.close((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+export function isConstraintViolation(error) {
+  const code = String(error?.code || "");
+  return code.startsWith("SQLITE_CONSTRAINT") || code.startsWith("23");
 }
 
 // ---------------------------------------------------------------------
@@ -296,7 +487,7 @@ async function ensureFacultyEvaluationSchema(db) {
   );
   await run(
     db,
-    "CREATE INDEX IF NOT EXISTS idx_evaluation_participation_student ON evaluation_participation(studentId, evaluationId)",
+    "CREATE INDEX IF NOT EXISTS idx_evaluation_participation_student ON evaluation_participation(evaluationId, studentId)",
   );
   await run(
     db,
@@ -314,9 +505,10 @@ async function ensureFacultyEvaluationSchema(db) {
   for (const [categoryOrder, category] of FACULTY_EVALUATION_QUESTIONNAIRE.entries()) {
     await run(
       db,
-      `INSERT OR IGNORE INTO evaluation_criteria
+      `INSERT INTO evaluation_criteria
        (id, name, description, displayOrder, isActive)
-       VALUES (?, ?, ?, ?, 1)`,
+       VALUES (?, ?, ?, ?, 1)
+       ON CONFLICT DO NOTHING`,
       [
         `faculty-evaluation-category-${categoryOrder + 1}`,
         category.name,
@@ -330,9 +522,10 @@ async function ensureFacultyEvaluationSchema(db) {
     for (const [questionOrder, questionText] of category.questions.entries()) {
       await run(
         db,
-        `INSERT OR IGNORE INTO evaluation_questions
+        `INSERT INTO evaluation_questions
          (id, criteriaId, questionText, isRequired, displayOrder, isActive)
-         VALUES (?, ?, ?, 1, ?, 1)`,
+         VALUES (?, ?, ?, 1, ?, 1)
+         ON CONFLICT DO NOTHING`,
         [
           `faculty-evaluation-question-${categoryOrder + 1}-${questionOrder + 1}`,
           savedCategory.id,
@@ -367,7 +560,7 @@ async function ensureFacultyEvaluationSchema(db) {
     if (!questions.length) {
       await run(
         db,
-        `INSERT OR IGNORE INTO evaluation_period_questions
+        `INSERT INTO evaluation_period_questions
          (evaluationId, questionId, criteriaId, categoryName, categoryOrder, questionText,
           questionOrder, isRequired, questionType)
          SELECT ?, q.id, c.id, c.name, c.displayOrder, q.questionText, q.displayOrder, 1, 'rating'
@@ -375,7 +568,8 @@ async function ensureFacultyEvaluationSchema(db) {
          JOIN evaluation_criteria c ON c.id = q.criteriaId
          WHERE ${FACULTY_EVALUATION_QUESTIONNAIRE.flatMap((category) =>
            category.questions.map(() => "(c.name = ? AND q.questionText = ?)"),
-         ).join(" OR ")}`,
+         ).join(" OR ")}
+         ON CONFLICT DO NOTHING`,
         [
           period.id,
           ...FACULTY_EVALUATION_QUESTIONNAIRE.flatMap((category) =>
@@ -402,9 +596,10 @@ async function ensureFacultyEvaluationSchema(db) {
     const snapshot = { version: 1, ratingScale, questions };
     await run(
       db,
-      `INSERT OR IGNORE INTO evaluation_questionnaire_versions
+      `INSERT INTO evaluation_questionnaire_versions
        (id, evaluationId, version, questionnaireJson, publishedAt)
-       VALUES (?, ?, 1, ?, ?)`,
+       VALUES (?, ?, 1, ?, ?)
+       ON CONFLICT DO NOTHING`,
       [crypto.randomUUID(), period.id, JSON.stringify(snapshot), period.createdAt || Date.now()],
     );
     await run(db, "UPDATE faculty_evaluations SET questionnaireVersion = 1 WHERE id = ?", [
@@ -417,6 +612,11 @@ async function ensureFacultyEvaluationSchema(db) {
 // MAIN INITIALIZATION
 // ---------------------------------------------------------------------
 export async function initDb(db) {
+  if (db instanceof PostgresDatabase) {
+    await assertPostgresSchema(db);
+    return;
+  }
+
   await run(db, "PRAGMA foreign_keys = ON");
 
   // ------------------------------------------------------------------
