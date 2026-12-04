@@ -143,6 +143,7 @@ export interface AttendancePayload {
   date: string;
   status: "present" | "absent" | "late" | "excused";
   time?: string;
+  baseUpdatedAt?: number | null;
 }
 
 export interface AttendanceBulkPayload extends AttendancePayload {
@@ -154,6 +155,10 @@ export interface BulkAttendanceResult {
   id?: string;
   status: "created" | "updated" | "failed";
   error?: string;
+  serverStatus?: string;
+  serverTime?: string | null;
+  serverUpdatedAt?: number;
+  code?: string;
 }
 
 // ---------------------------------------------------------------------

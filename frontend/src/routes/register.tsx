@@ -154,7 +154,8 @@ function RegisterPage() {
             setSubmitted(
               normalizedStatus === "submitted" ||
                 normalizedStatus === "under_review" ||
-                normalizedStatus === "approved",
+                normalizedStatus === "approved" ||
+                (normalizedStatus === "pending" && record.hasRegistrationApplication === true),
             );
             if (normalizedStatus === "approved") {
               navigate({ to: "/dashboard/student" });
@@ -376,11 +377,11 @@ function RegisterPage() {
     }
   };
 
+  const normalizedStudentStatus = String(studentRecord?.status || "").toLowerCase();
   if (
     submitted ||
-    ["pending", "submitted", "under_review"].includes(
-      String(studentRecord?.status || "").toLowerCase(),
-    )
+    ["submitted", "under_review"].includes(normalizedStudentStatus) ||
+    (normalizedStudentStatus === "pending" && studentRecord?.hasRegistrationApplication === true)
   ) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background px-4">

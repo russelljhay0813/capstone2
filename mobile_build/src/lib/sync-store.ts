@@ -12,6 +12,7 @@ import {
 } from "./db";
 import { ApiError, saveAttendanceBulk } from "./api";
 import { useToastStore } from "./toast-store";
+import { deleteAuthData } from "./storage";
 
 type SyncOutcome = "synced" | "offline" | "failed" | "nothing-to-sync" | "already-syncing";
 
@@ -37,7 +38,7 @@ function isConnectedToInternet(state: NetInfoState): boolean {
 }
 
 function isPermanentRecordError(message: string): boolean {
-  return /invalid|missing|required|forbidden|not authorized|not enrolled|not found|unauthorized/i.test(
+  return /conflict|invalid|missing|required|forbidden|not authorized|not enrolled|not found|unauthorized/i.test(
     message,
   );
 }
@@ -159,8 +160,9 @@ export const useSyncStore = create<SyncState>((set, get) => ({
           studentId: record.studentId,
           subjectOfferingId: record.offeringId,
           date: record.date,
-          status: record.status,
+          status: record.status as "present" | "absent" | "late" | "excused",
           time: record.time,
+          baseUpdatedAt: record.serverUpdatedAt ?? null,
         })),
       );
       const resultsById = new Map(
@@ -201,6 +203,9 @@ export const useSyncStore = create<SyncState>((set, get) => ({
       return "synced";
     } catch (error) {
       const status = error instanceof ApiError ? error.status : undefined;
+      if (status === 401) {
+        void deleteAuthData();
+      }
       const message =
         status === 401
           ? "Authentication expired. Sign in again to synchronize saved attendance."

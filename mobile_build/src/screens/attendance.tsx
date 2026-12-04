@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { FlatList, Pressable, StyleSheet, View } from "react-native";
 import { Button, Card, Text, TextInput } from "react-native-paper";
-import { getOfferingById, getOfferingRoster, saveAttendanceRecord } from "../lib/db";
+import { getOfferingById, getOfferingRoster, saveAttendanceRecord, type OfferingRecord, type RosterStudent } from "../lib/db";
 import { useSyncStore } from "../lib/sync-store";
 import { useToastStore } from "../lib/toast-store";
 import { generateId } from "../lib/utils";
@@ -14,7 +14,7 @@ const statuses = [
   { value: "excused", label: "Excused", color: colors.teal, background: colors.tealSoft },
 ];
 
-type Student = Record<string, any>;
+type Student = RosterStudent;
 
 function localDateString(date: Date): string {
   const year = date.getFullYear();
@@ -33,7 +33,7 @@ export default function SubjectAttendanceScreen({ offeringId }: { offeringId: st
   const [students, setStudents] = useState<Student[]>([]);
   const [search, setSearch] = useState("");
   const [selectedStatus, setSelectedStatus] = useState<Record<string, string>>({});
-  const [offering, setOffering] = useState<any>(null);
+  const [offering, setOffering] = useState<OfferingRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [dateInput, setDateInput] = useState(() => localDateString(new Date()));
   const [loadingError, setLoadingError] = useState<string | null>(null);
@@ -107,6 +107,7 @@ export default function SubjectAttendanceScreen({ offeringId }: { offeringId: st
         semester: offering.semesterName ?? "",
         status,
         syncStatus: "pending",
+        serverUpdatedAt: student.serverUpdatedAt ?? null,
         updatedAt: Date.now(),
       });
       setSelectedStatus((previous) => ({ ...previous, [student.studentId]: status }));

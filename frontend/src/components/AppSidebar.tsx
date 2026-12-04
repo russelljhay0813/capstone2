@@ -21,7 +21,9 @@ import {
   PieChart,
 } from "lucide-react";
 import { Link, useLocation } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
 import { useAuth, type UserRole } from "@/lib/auth-context";
+import { fetchRegistrarApplicationCounts } from "@/lib/api";
 import {
   Sidebar,
   SidebarContent,
@@ -101,6 +103,43 @@ export function AppSidebar() {
   const { state } = useSidebar();
   const collapsed = state === "collapsed";
   const location = useLocation();
+  const [pendingApplications, setPendingApplications] = useState<number | null>(null);
+  const [applicationCountError, setApplicationCountError] = useState(false);
+
+  useEffect(() => {
+    if (user?.role !== "registrar") {
+      setPendingApplications(null);
+      setApplicationCountError(false);
+      return;
+    }
+
+    let active = true;
+    const refreshPendingCount = () => {
+      fetchRegistrarApplicationCounts()
+        .then((counts) => {
+          if (!active) return;
+          setPendingApplications(counts.pending);
+          setApplicationCountError(false);
+        })
+        .catch((error: unknown) => {
+          if (!active) return;
+          console.error("Could not refresh the pending application count.", error);
+          setPendingApplications(null);
+          setApplicationCountError(true);
+        });
+    };
+
+    refreshPendingCount();
+    window.addEventListener("focus", refreshPendingCount);
+    window.addEventListener("storage", refreshPendingCount);
+    window.addEventListener("bwest:registrations-changed", refreshPendingCount);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refreshPendingCount);
+      window.removeEventListener("storage", refreshPendingCount);
+      window.removeEventListener("bwest:registrations-changed", refreshPendingCount);
+    };
+  }, [user?.role, location.pathname]);
 
   if (!user) return null;
 
@@ -138,12 +177,33 @@ export function AppSidebar() {
             <SidebarMenu>
               {navItems.map((item) => {
                 const active = location.pathname === item.url;
+                const isApplicationsItem = item.url === "/dashboard/registrar/registrations";
                 return (
                   <SidebarMenuItem key={item.title}>
                     <SidebarMenuButton asChild isActive={active}>
-                      <Link to={item.url}>
+                      <Link to={item.url} className={isApplicationsItem ? "relative" : undefined}>
                         <item.icon className="h-4 w-4" />
                         {!collapsed && <span>{item.title}</span>}
+                        {isApplicationsItem && applicationCountError && (
+                          <span
+                            className={`rounded-full bg-destructive px-1.5 py-0.5 text-[10px] font-semibold text-destructive-foreground ${collapsed ? "absolute -right-1 -top-1" : "ml-auto"}`}
+                            title="Pending application count is unavailable"
+                            aria-label="Pending application count is unavailable"
+                          >
+                            !
+                          </span>
+                        )}
+                        {isApplicationsItem &&
+                          !applicationCountError &&
+                          pendingApplications !== null &&
+                          pendingApplications > 0 && (
+                            <span
+                              className={`rounded-full bg-destructive px-1.5 py-0.5 text-[10px] font-semibold text-destructive-foreground ${collapsed ? "absolute -right-1 -top-1" : "ml-auto"}`}
+                              aria-label={`${pendingApplications} pending applications`}
+                            >
+                              {pendingApplications}
+                            </span>
+                          )}
                       </Link>
                     </SidebarMenuButton>
                   </SidebarMenuItem>

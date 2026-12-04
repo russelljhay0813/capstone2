@@ -59,7 +59,7 @@ The preserved review reports are in [`docs/reports/`](./docs/reports/).
   ```bash
    npm run seed:test
   ```
-- This creates 200 marked student records, accounts, curriculum-backed offerings, enrollments, grades, attendance, notifications, and academic history. Use `npm run seed:test:reset` to regenerate it safely.
+- This creates 180 marked student records, accounts, curriculum-backed offerings, enrollments, grades, attendance, notifications, and academic history. Use `npm run seed:test:reset` to regenerate it safely.
 - All mock student accounts use the password `PiatTest2026!`; the generated report is written to `MOCK_DATA_TEST_REPORT.md`.
 
 ## Notes

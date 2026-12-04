@@ -2,9 +2,16 @@ import { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { ActivityIndicator, Button, Text, TextInput } from "react-native-paper";
 import { useRouter } from "expo-router";
-import { fetchFacultyOfferings, fetchOfferingStudents, loginUser } from "../lib/api";
-import { getAuthData, saveAuthData } from "../lib/storage";
-import { initDb, upsertFaculty, upsertOfferingStudents, upsertOfferings, upsertStudents } from "../lib/db";
+import { fetchAttendanceHistory, fetchFacultyOfferings, fetchOfferingStudents, loginUser } from "../lib/api";
+import { deleteAuthData, getAuthData, isJwtExpired, saveAuthData } from "../lib/storage";
+import {
+  initDb,
+  replaceFacultyAssignmentCache,
+  replaceOfferingRosterCache,
+  upsertFaculty,
+  upsertServerAttendance,
+  upsertStudents,
+} from "../lib/db";
 import { useToastStore } from "../lib/toast-store";
 import { colors } from "../components/MobileShell";
 import { PiatLogo } from "../components/PiatLogo";
@@ -22,7 +29,13 @@ export default function LoginScreen() {
     let active = true;
     getAuthData()
       .then((auth) => {
-        if (active && auth?.user?.role === "faculty") router.replace("/dashboard");
+        if (!active) return;
+        if (auth?.user?.role === "faculty" && auth.token && !isJwtExpired(auth.token)) {
+          router.replace("/dashboard");
+        } else if (auth) {
+          void deleteAuthData();
+          showToast("Your session has expired. Sign in again; saved attendance remains on this device.", "error");
+        }
       })
       .catch((err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
@@ -42,11 +55,16 @@ export default function LoginScreen() {
       await saveAuthData({ token: authData.token, user: authData });
       await upsertFaculty({ id: authData.id, email: authData.email, firstName: authData.firstName, lastName: authData.lastName, role: authData.role, program: authData.program ?? null, yearLevel: authData.yearLevel ?? null, semester: authData.semester ?? null, academicYear: authData.academicYear ?? null });
       const offerings = await fetchFacultyOfferings();
-      await upsertOfferings(offerings.map((offering) => ({ ...offering, facultyId: authData.id })));
+      await replaceFacultyAssignmentCache(
+        authData.id,
+        offerings.map((offering) => ({ ...offering, facultyId: authData.id })),
+      );
       for (const offering of offerings) {
         const students = await fetchOfferingStudents(offering.id);
-        await upsertStudents(students.map((student: any) => ({ ...student, program: student.program ?? null, yearLevel: student.yearLevel ?? null, semester: student.semester ?? null, academicYear: student.academicYear ?? null })));
-        await upsertOfferingStudents(offering.id, students.map((student: any) => student.studentId));
+        await upsertStudents(students.map((student) => ({ id: student.id, studentId: student.studentId, firstName: student.firstName, lastName: student.lastName, program: student.program ?? null, yearLevel: student.yearLevel ?? null, semester: student.semester ?? null, academicYear: student.academicYear ?? null })));
+        await replaceOfferingRosterCache(offering.id, students.map((student) => student.studentId));
+        const history = await fetchAttendanceHistory(offering.id);
+        await upsertServerAttendance(history);
       }
       router.replace("/dashboard");
     } catch (err) {

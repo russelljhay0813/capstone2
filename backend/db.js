@@ -3,14 +3,34 @@ import crypto from "crypto";
 import { existsSync } from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import pg from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { FACULTY_EVALUATION_QUESTIONNAIRE } from "./faculty-evaluation-questionnaire.js";
+import { preparePostgresSql } from "./postgres-sql.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const databasePath = path.resolve(__dirname, "..", "database", "piat.db");
 const legacyDatabasePath = path.join(__dirname, "piat.db");
 const DB_PATH =
-  process.env.PIAT_DB_PATH ||
-  (existsSync(legacyDatabasePath) ? legacyDatabasePath : databasePath);
+  process.env.PIAT_DB_PATH || (existsSync(legacyDatabasePath) ? legacyDatabasePath : databasePath);
+const { Pool, types } = pg;
+const transactionContext = new AsyncLocalStorage();
+
+types.setTypeParser(20, (value) => {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : value;
+});
+types.setTypeParser(1700, (value) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : value;
+});
+
+class PostgresDatabase {
+  constructor(pool) {
+    this.driver = "postgres";
+    this.pool = pool;
+  }
+}
 
 function hashSeedPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -20,16 +40,49 @@ function hashSeedPassword(password) {
 // ---------------------------------------------------------------------
 // Database helper functions
 // ---------------------------------------------------------------------
-export function openDb() {
+export function openDb({ readOnly = false } = {}) {
+  const databaseUrl = String(process.env.DATABASE_URL || "").trim();
+  if (databaseUrl && !process.env.PIAT_DB_PATH) {
+    const pool = new Pool({
+      connectionString: databaseUrl,
+      max: 10,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30000,
+      ...(readOnly ? { options: "-c default_transaction_read_only=on" } : {}),
+    });
+    pool.on("error", (error) => {
+      console.error("Unexpected error from an idle PostgreSQL client.", error.code || "unknown");
+    });
+    return new PostgresDatabase(pool);
+  }
+
   return new Promise((resolve, reject) => {
-    const db = new sqlite3.Database(DB_PATH, (err) => {
+    const flags = readOnly ? sqlite3.OPEN_READONLY : sqlite3.OPEN_READWRITE | sqlite3.OPEN_CREATE;
+    const db = new sqlite3.Database(DB_PATH, flags, (err) => {
       if (err) reject(err);
       else resolve(db);
     });
   });
 }
 
-export function run(db, sql, params = []) {
+function postgresTarget(db) {
+  if (!(db instanceof PostgresDatabase)) return null;
+  const context = transactionContext.getStore();
+  return context?.database === db ? context.client : db.pool;
+}
+
+export async function run(db, sql, params = []) {
+  const target = postgresTarget(db);
+  if (target) {
+    const result = await target.query(preparePostgresSql(sql), params);
+    return {
+      changes: result.rowCount ?? 0,
+      lastID: result.rows[0]?.id,
+      rowCount: result.rowCount ?? 0,
+      rows: result.rows,
+    };
+  }
+
   return new Promise((resolve, reject) => {
     db.run(sql, params, function (err) {
       if (err) reject(err);
@@ -38,7 +91,10 @@ export function run(db, sql, params = []) {
   });
 }
 
-export function all(db, sql, params = []) {
+export async function all(db, sql, params = []) {
+  const target = postgresTarget(db);
+  if (target) return (await target.query(preparePostgresSql(sql), params)).rows;
+
   return new Promise((resolve, reject) => {
     db.all(sql, params, (err, rows) => {
       if (err) reject(err);
@@ -47,7 +103,10 @@ export function all(db, sql, params = []) {
   });
 }
 
-export function get(db, sql, params = []) {
+export async function get(db, sql, params = []) {
+  const target = postgresTarget(db);
+  if (target) return (await target.query(preparePostgresSql(sql), params)).rows[0];
+
   return new Promise((resolve, reject) => {
     db.get(sql, params, (err, row) => {
       if (err) reject(err);
@@ -56,7 +115,63 @@ export function get(db, sql, params = []) {
   });
 }
 
-export function withTransaction(db, callback) {
+export async function withTransaction(db, callback) {
+  if (db instanceof PostgresDatabase) {
+    const currentContext = transactionContext.getStore();
+    if (currentContext?.database === db) {
+      const savepoint = `piat_savepoint_${++currentContext.savepointCounter}`;
+      await currentContext.client.query(`SAVEPOINT ${savepoint}`);
+      try {
+        const result = await callback();
+        await currentContext.client.query(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (error) {
+        try {
+          await currentContext.client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          await currentContext.client.query(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [error, rollbackError],
+            "The nested database transaction failed and its rollback also failed.",
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+    }
+
+    const client = await db.pool.connect();
+    let transactionStarted = false;
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+      return await transactionContext.run(
+        { database: db, client, savepointCounter: 0 },
+        async () => {
+          const result = await callback();
+          await client.query("COMMIT");
+          transactionStarted = false;
+          return result;
+        },
+      );
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [error, rollbackError],
+            "The database transaction failed and rollback also failed.",
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   return new Promise((resolve, reject) => {
     db.serialize(async () => {
       try {
@@ -65,11 +180,87 @@ export function withTransaction(db, callback) {
         await run(db, "COMMIT");
         resolve(result);
       } catch (error) {
-        await run(db, "ROLLBACK").catch(() => {});
+        try {
+          await run(db, "ROLLBACK");
+        } catch (rollbackError) {
+          reject(
+            new AggregateError(
+              [error, rollbackError],
+              "The SQLite transaction failed and rollback also failed.",
+              { cause: error },
+            ),
+          );
+          return;
+        }
         reject(error);
       }
     });
   });
+}
+
+export async function checkDbHealth(db) {
+  const result = await get(db, "SELECT 1 AS ok");
+  if (Number(result?.ok) !== 1)
+    throw new Error("Database health check returned an unexpected result.");
+  return true;
+}
+
+export async function assertPostgresSchema(db) {
+  if (!(db instanceof PostgresDatabase)) {
+    throw new TypeError("PostgreSQL schema checks require a PostgreSQL database connection.");
+  }
+  await checkDbHealth(db);
+
+  const tableCount = Number(
+    (
+      await get(
+        db,
+        `SELECT COUNT(*) AS count
+       FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+      )
+    )?.count,
+  );
+  if (tableCount < 29) {
+    throw new Error(
+      `PostgreSQL schema is incomplete (${tableCount}/29 tables). Apply database/postgres/schema.sql before starting the backend.`,
+    );
+  }
+
+  const ratingCheckCount = Number(
+    (
+      await get(
+        db,
+        `SELECT COUNT(*) AS count
+       FROM pg_constraint
+       WHERE connamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public')
+         AND conrelid = 'public."evaluation_period_questions"'::regclass
+         AND contype = 'c'
+         AND pg_get_constraintdef(oid) LIKE '%questionType%'`,
+      )
+    )?.count,
+  );
+  if (ratingCheckCount !== 1) {
+    throw new Error(
+      "PostgreSQL schema is missing the approved rating-only questionType constraint.",
+    );
+  }
+  return true;
+}
+
+export async function closeDb(db) {
+  if (db instanceof PostgresDatabase) {
+    await db.pool.end();
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    db.close((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+export function isConstraintViolation(error) {
+  const code = String(error?.code || "");
+  return code.startsWith("SQLITE_CONSTRAINT") || code.startsWith("23");
 }
 
 // ---------------------------------------------------------------------
@@ -203,7 +394,7 @@ async function ensureFacultyEvaluationSchema(db) {
     db,
     "faculty_evaluations",
     "ratingScale",
-    "TEXT NOT NULL DEFAULT '[{\"value\":1,\"label\":\"Poor\"},{\"value\":2,\"label\":\"Fair\"},{\"value\":3,\"label\":\"Satisfactory\"},{\"value\":4,\"label\":\"Very Satisfactory\"},{\"value\":5,\"label\":\"Excellent\"}]'",
+    'TEXT NOT NULL DEFAULT \'[{"value":1,"label":"Poor"},{"value":2,"label":"Fair"},{"value":3,"label":"Satisfactory"},{"value":4,"label":"Very Satisfactory"},{"value":5,"label":"Excellent"}]\'',
   );
   await addColumnIfMissing(
     db,
@@ -296,7 +487,7 @@ async function ensureFacultyEvaluationSchema(db) {
   );
   await run(
     db,
-    "CREATE INDEX IF NOT EXISTS idx_evaluation_participation_student ON evaluation_participation(studentId, evaluationId)",
+    "CREATE INDEX IF NOT EXISTS idx_evaluation_participation_student ON evaluation_participation(evaluationId, studentId)",
   );
   await run(
     db,
@@ -314,10 +505,16 @@ async function ensureFacultyEvaluationSchema(db) {
   for (const [categoryOrder, category] of FACULTY_EVALUATION_QUESTIONNAIRE.entries()) {
     await run(
       db,
-      `INSERT OR IGNORE INTO evaluation_criteria
+      `INSERT INTO evaluation_criteria
        (id, name, description, displayOrder, isActive)
-       VALUES (?, ?, ?, ?, 1)`,
-      [`faculty-evaluation-category-${categoryOrder + 1}`, category.name, category.description, categoryOrder + 1],
+       VALUES (?, ?, ?, ?, 1)
+       ON CONFLICT DO NOTHING`,
+      [
+        `faculty-evaluation-category-${categoryOrder + 1}`,
+        category.name,
+        category.description,
+        categoryOrder + 1,
+      ],
     );
     const savedCategory = await get(db, "SELECT id FROM evaluation_criteria WHERE name = ?", [
       category.name,
@@ -325,9 +522,10 @@ async function ensureFacultyEvaluationSchema(db) {
     for (const [questionOrder, questionText] of category.questions.entries()) {
       await run(
         db,
-        `INSERT OR IGNORE INTO evaluation_questions
+        `INSERT INTO evaluation_questions
          (id, criteriaId, questionText, isRequired, displayOrder, isActive)
-         VALUES (?, ?, ?, 1, ?, 1)`,
+         VALUES (?, ?, ?, 1, ?, 1)
+         ON CONFLICT DO NOTHING`,
         [
           `faculty-evaluation-question-${categoryOrder + 1}-${questionOrder + 1}`,
           savedCategory.id,
@@ -362,7 +560,7 @@ async function ensureFacultyEvaluationSchema(db) {
     if (!questions.length) {
       await run(
         db,
-        `INSERT OR IGNORE INTO evaluation_period_questions
+        `INSERT INTO evaluation_period_questions
          (evaluationId, questionId, criteriaId, categoryName, categoryOrder, questionText,
           questionOrder, isRequired, questionType)
          SELECT ?, q.id, c.id, c.name, c.displayOrder, q.questionText, q.displayOrder, 1, 'rating'
@@ -370,7 +568,8 @@ async function ensureFacultyEvaluationSchema(db) {
          JOIN evaluation_criteria c ON c.id = q.criteriaId
          WHERE ${FACULTY_EVALUATION_QUESTIONNAIRE.flatMap((category) =>
            category.questions.map(() => "(c.name = ? AND q.questionText = ?)"),
-         ).join(" OR ")}`,
+         ).join(" OR ")}
+         ON CONFLICT DO NOTHING`,
         [
           period.id,
           ...FACULTY_EVALUATION_QUESTIONNAIRE.flatMap((category) =>
@@ -397,9 +596,10 @@ async function ensureFacultyEvaluationSchema(db) {
     const snapshot = { version: 1, ratingScale, questions };
     await run(
       db,
-      `INSERT OR IGNORE INTO evaluation_questionnaire_versions
+      `INSERT INTO evaluation_questionnaire_versions
        (id, evaluationId, version, questionnaireJson, publishedAt)
-       VALUES (?, ?, 1, ?, ?)`,
+       VALUES (?, ?, 1, ?, ?)
+       ON CONFLICT DO NOTHING`,
       [crypto.randomUUID(), period.id, JSON.stringify(snapshot), period.createdAt || Date.now()],
     );
     await run(db, "UPDATE faculty_evaluations SET questionnaireVersion = 1 WHERE id = ?", [
@@ -412,6 +612,11 @@ async function ensureFacultyEvaluationSchema(db) {
 // MAIN INITIALIZATION
 // ---------------------------------------------------------------------
 export async function initDb(db) {
+  if (db instanceof PostgresDatabase) {
+    await assertPostgresSchema(db);
+    return;
+  }
+
   await run(db, "PRAGMA foreign_keys = ON");
 
   // ------------------------------------------------------------------
@@ -807,10 +1012,17 @@ export async function initDb(db) {
   // 4. GENERATE MISSING SUBJECT OFFERINGS FROM CURRICULUM
   // ------------------------------------------------------------------
   const activePrograms = await all(db, "SELECT * FROM programs WHERE status = 'active'");
-  const activeAcademicYears = await all(db, "SELECT * FROM academicYears WHERE status = 'active' ORDER BY code DESC");
+  const activeAcademicYears = await all(
+    db,
+    "SELECT * FROM academicYears WHERE status = 'active' ORDER BY code DESC",
+  );
   for (const program of activePrograms) {
     for (const academicYear of activeAcademicYears) {
-      const semesters = await all(db, "SELECT * FROM semesters WHERE academicYearId = ? AND status = 'active' ORDER BY sequence", [academicYear.id]);
+      const semesters = await all(
+        db,
+        "SELECT * FROM semesters WHERE academicYearId = ? AND status = 'active' ORDER BY sequence",
+        [academicYear.id],
+      );
       for (const semester of semesters) {
         const yearLevels = await all(
           db,
@@ -824,17 +1036,38 @@ export async function initDb(db) {
             [program.id, yearLevelRow.yearLevel, semester.id, academicYear.id],
           );
           if (!section) {
-            const programHash = crypto.createHash("md5").update(String(program.id || program.name || "program")).digest("hex").slice(0, 6).toUpperCase();
-            const yearToken = String(yearLevelRow.yearLevel || "1st Year").replace(/\D/g, "").slice(0, 2) || "1";
+            const programHash = crypto
+              .createHash("md5")
+              .update(String(program.id || program.name || "program"))
+              .digest("hex")
+              .slice(0, 6)
+              .toUpperCase();
+            const yearToken =
+              String(yearLevelRow.yearLevel || "1st Year")
+                .replace(/\D/g, "")
+                .slice(0, 2) || "1";
             const semesterToken = String(semester.sequence || "1").padStart(2, "0");
-            const academicToken = String(academicYear.code || "2026-2027").replace(/[^0-9]/g, "").slice(-2) || "26";
+            const academicToken =
+              String(academicYear.code || "2026-2027")
+                .replace(/[^0-9]/g, "")
+                .slice(-2) || "26";
             const sectionCode = `SEC-${programHash}-${yearToken}-${semesterToken}-${academicToken}`;
             const sectionId = crypto.randomUUID();
             await run(
               db,
               `INSERT INTO sections (id, code, name, programId, yearLevel, semesterId, academicYearId, status, createdAt)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [sectionId, sectionCode, `${yearLevelRow.yearLevel} ${semester.name}`, program.id, yearLevelRow.yearLevel, semester.id, academicYear.id, "active", Date.now()],
+              [
+                sectionId,
+                sectionCode,
+                `${yearLevelRow.yearLevel} ${semester.name}`,
+                program.id,
+                yearLevelRow.yearLevel,
+                semester.id,
+                academicYear.id,
+                "active",
+                Date.now(),
+              ],
             );
             section = { id: sectionId };
           }
@@ -855,7 +1088,17 @@ export async function initDb(db) {
                 db,
                 `INSERT INTO subjectOfferings (id, subjectId, academicYearId, semesterId, sectionId, schedule, room, status, createdAt)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [crypto.randomUUID(), item.subjectId, academicYear.id, semester.id, section.id, "TBA", "TBA", "active", Date.now()],
+                [
+                  crypto.randomUUID(),
+                  item.subjectId,
+                  academicYear.id,
+                  semester.id,
+                  section.id,
+                  "TBA",
+                  "TBA",
+                  "active",
+                  Date.now(),
+                ],
               );
             }
           }
@@ -872,10 +1115,30 @@ export async function initDb(db) {
   const existingAY = await get(db, "SELECT id FROM academicYears LIMIT 1");
   if (!existingAY) {
     const years = [
-      { code: "2025-2026", name: "Academic Year 2025-2026", start: "2025-06-01", end: "2026-03-31" },
-      { code: "2026-2027", name: "Academic Year 2026-2027", start: "2026-06-01", end: "2027-03-31" },
-      { code: "2027-2028", name: "Academic Year 2027-2028", start: "2027-06-01", end: "2028-03-31" },
-      { code: "2028-2029", name: "Academic Year 2028-2029", start: "2028-06-01", end: "2029-03-31" },
+      {
+        code: "2025-2026",
+        name: "Academic Year 2025-2026",
+        start: "2025-06-01",
+        end: "2026-03-31",
+      },
+      {
+        code: "2026-2027",
+        name: "Academic Year 2026-2027",
+        start: "2026-06-01",
+        end: "2027-03-31",
+      },
+      {
+        code: "2027-2028",
+        name: "Academic Year 2027-2028",
+        start: "2027-06-01",
+        end: "2028-03-31",
+      },
+      {
+        code: "2028-2029",
+        name: "Academic Year 2028-2029",
+        start: "2028-06-01",
+        end: "2029-03-31",
+      },
     ];
     const now = Date.now();
     for (const y of years) {
@@ -883,7 +1146,7 @@ export async function initDb(db) {
         db,
         `INSERT INTO academicYears (id, code, name, startDate, endDate, status, createdAt)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [crypto.randomUUID(), y.code, y.name, y.start, y.end, "active", now]
+        [crypto.randomUUID(), y.code, y.name, y.start, y.end, "active", now],
       );
     }
 
@@ -900,7 +1163,7 @@ export async function initDb(db) {
           db,
           `INSERT INTO semesters (id, code, name, sequence, academicYearId, status, createdAt)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [crypto.randomUUID(), s.code, s.name, s.seq, firstAY.id, "active", now]
+          [crypto.randomUUID(), s.code, s.name, s.seq, firstAY.id, "active", now],
         );
       }
     }
@@ -957,235 +1220,1796 @@ export async function initDb(db) {
       await run(
         db,
         `INSERT INTO programs (id, name, description, status, createdAt) VALUES (?, ?, ?, ?, ?)`,
-        [id, name, "", "active", now]
+        [id, name, "", "active", now],
       );
     }
 
     // ---- Full Curriculum Data (copied verbatim from your original file) ----
     const curriculumItems = [
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "COM 101", "Purposive Communication", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "MATH 101", "Mathematics in the Modern World", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "HOS 101", "Introduction to Hospitality Industry", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "HOS 102", "Fundamentals of Food Service Operations", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "HOS 103", "Basic Housekeeping Procedures", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "CS 101", "Computer Fundamentals", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "PE 101", "Physical Fitness 1", 2],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "1st Semester", "NSTP 101", "National Service Training Program 1", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "PSY 101", "Understanding the Self", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "HIST 101", "Readings in Philippine History", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "HOS 104", "Front Office Operations", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "HOS 105", "Food and Beverage Service", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "HOS 106", "Basic Culinary Arts", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "HOS 107", "Hospitality Computer Applications", 3],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "PE 102", "Physical Fitness 2", 2],
-      ["Diploma in Hospitality Services and Technology", "1st Year", "2nd Semester", "NSTP 102", "National Service Training Program 2", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "1st Semester", "HOS 201", "Kitchen Operations", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "1st Semester", "HOS 202", "Housekeeping Management", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "1st Semester", "HOS 203", "Food Safety and Sanitation", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "1st Semester", "HOS 204", "Event Planning Fundamentals", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "1st Semester", "HOS 205", "Customer Service Excellence", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "1st Semester", "ACC 101", "Hospitality Accounting", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "1st Semester", "LANG 101", "Foreign Language for Hospitality I", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "2nd Semester", "HOS 206", "Restaurant Operations", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "2nd Semester", "HOS 207", "Hotel Operations Management", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "2nd Semester", "HOS 208", "Bartending and Beverage Management", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "2nd Semester", "HOS 209", "Tourism Geography", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "2nd Semester", "MKT 101", "Hospitality Marketing", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "2nd Semester", "LANG 102", "Foreign Language for Hospitality II", 3],
-      ["Diploma in Hospitality Services and Technology", "2nd Year", "2nd Semester", "ENT 101", "Entrepreneurship", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "1st Semester", "HOS 301", "Hospitality Human Resource Management", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "1st Semester", "HOS 302", "Banquet and Catering Management", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "1st Semester", "MKT 301", "Hospitality Sales and Marketing", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "1st Semester", "HOS 303", "Property Management Systems", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "1st Semester", "HOS 304", "Sustainable Hospitality", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "1st Semester", "RES 101", "Research Methods", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "2nd Semester", "FIN 101", "Hospitality Financial Management", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "2nd Semester", "HOS 305", "Resort Operations", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "2nd Semester", "HOS 306", "Hospitality Laws and Ethics", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "2nd Semester", "HOS 307", "Leadership and Supervision", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "2nd Semester", "HOS 308", "Events Management", 3],
-      ["Diploma in Hospitality Services and Technology", "3rd Year", "2nd Semester", "FEAS 101", "Feasibility Study", 3],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "1st Semester", "HOS 401", "Strategic Hospitality Management", 3],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "1st Semester", "HOS 402", "Hospitality Innovation and Technology", 3],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "1st Semester", "HOS 403", "Quality Assurance in Hospitality", 3],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "1st Semester", "OJT 401", "Internship/OJT (300-600 Hours)", 6],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "2nd Semester", "CAP 401", "Capstone Project", 3],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "2nd Semester", "OJT 402", "Internship II", 3],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "2nd Semester", "SEMINAR 401", "Seminar in Hospitality Trends", 2],
-      ["Diploma in Hospitality Services and Technology", "4th Year", "2nd Semester", "CAREER 101", "Career Development", 2],
-      ["Diploma in Tourism and Travel Services", "1st Year", "1st Semester", "COM 101", "Purposive Communication", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "1st Semester", "MATH 101", "Mathematics in the Modern World", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "1st Semester", "TOUR 101", "Introduction to Tourism", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "1st Semester", "TOUR 102", "Tourism Geography", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "1st Semester", "CS 101", "Computer Applications", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "1st Semester", "PE 101", "Physical Fitness 1", 2],
-      ["Diploma in Tourism and Travel Services", "1st Year", "1st Semester", "NSTP 101", "National Service Training Program 1", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "2nd Semester", "PSY 101", "Understanding the Self", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "2nd Semester", "HIST 101", "Philippine History", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "2nd Semester", "TOUR 103", "Tourism Principles", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "2nd Semester", "TOUR 104", "Customer Relations", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "2nd Semester", "TOUR 105", "Tour Guiding Fundamentals", 3],
-      ["Diploma in Tourism and Travel Services", "1st Year", "2nd Semester", "PE 102", "Physical Fitness 2", 2],
-      ["Diploma in Tourism and Travel Services", "1st Year", "2nd Semester", "NSTP 102", "National Service Training Program 2", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "1st Semester", "TOUR 201", "Airline Ticketing and Reservation Systems", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "1st Semester", "TOUR 202", "Travel Agency Operations", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "1st Semester", "TOUR 203", "Tour Packaging", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "1st Semester", "TOUR 204", "Tourism Marketing", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "1st Semester", "ECON 101", "Tourism Economics", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "1st Semester", "LANG 101", "Foreign Language I", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "2nd Semester", "TOUR 205", "Airport and Airline Operations", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "2nd Semester", "TOUR 206", "Sustainable Tourism", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "2nd Semester", "TOUR 207", "Tour Guiding Techniques", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "2nd Semester", "TOUR 208", "Event Tourism", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "2nd Semester", "ENT 101", "Entrepreneurship", 3],
-      ["Diploma in Tourism and Travel Services", "2nd Year", "2nd Semester", "LANG 102", "Foreign Language II", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "1st Semester", "TOUR 301", "International Tourism", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "1st Semester", "TOUR 302", "Ecotourism Management", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "1st Semester", "TOUR 303", "Cruise Operations", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "1st Semester", "TOUR 304", "Hospitality and Tourism Laws", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "1st Semester", "RES 101", "Tourism Research", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "2nd Semester", "TOUR 305", "Destination Management", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "2nd Semester", "TOUR 306", "MICE (Meetings, Incentives, Conferences and Exhibitions)", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "2nd Semester", "TOUR 307", "Tourism Planning", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "2nd Semester", "STAT 101", "Tourism Statistics", 3],
-      ["Diploma in Tourism and Travel Services", "3rd Year", "2nd Semester", "FEAS 101", "Feasibility Study", 3],
-      ["Diploma in Tourism and Travel Services", "4th Year", "1st Semester", "TOUR 401", "Tourism Management Strategies", 3],
-      ["Diploma in Tourism and Travel Services", "4th Year", "1st Semester", "QM 101", "Quality Management", 3],
-      ["Diploma in Tourism and Travel Services", "4th Year", "1st Semester", "OJT 401", "Internship/OJT", 6],
-      ["Diploma in Tourism and Travel Services", "4th Year", "2nd Semester", "CAP 401", "Capstone Project", 3],
-      ["Diploma in Tourism and Travel Services", "4th Year", "2nd Semester", "OJT 402", "Internship II", 3],
-      ["Diploma in Tourism and Travel Services", "4th Year", "2nd Semester", "SEMINAR 401", "Tourism Seminar", 2],
-      ["Diploma in Tourism and Travel Services", "4th Year", "2nd Semester", "CAREER 101", "Career Preparation", 2],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "COM 101", "Purposive Communication", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "MDA 101", "Introduction to Multimedia Arts", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "DRAW 101", "Drawing Fundamentals", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "DES 101", "Design Principles", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "CS 101", "Computer Fundamentals", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "MDA 102", "Digital Imaging", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "PE 101", "Physical Fitness 1", 2],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "1st Semester", "NSTP 101", "National Service Training Program 1", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "2nd Semester", "PSY 101", "Understanding the Self", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "2nd Semester", "ART 101", "Art Appreciation", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "2nd Semester", "DES 102", "Typography", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "2nd Semester", "DES 103", "Graphic Design", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "2nd Semester", "DES 104", "Color Theory", 3],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "2nd Semester", "PE 102", "Physical Fitness 2", 2],
-      ["Diploma in Multimedia Arts and Design", "1st Year", "2nd Semester", "NSTP 102", "National Service Training Program 2", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "1st Semester", "MDA 201", "Adobe Photoshop", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "1st Semester", "MDA 202", "Adobe Illustrator", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "1st Semester", "MDA 203", "Photography", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "1st Semester", "DES 201", "Branding and Identity Design", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "1st Semester", "MDA 204", "Digital Illustration", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "1st Semester", "WEB 101", "Web Design Fundamentals", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "2nd Semester", "MDA 205", "Adobe InDesign", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "2nd Semester", "MDA 206", "Motion Graphics", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "2nd Semester", "MDA 207", "Video Editing", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "2nd Semester", "DES 202", "UI/UX Design", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "2nd Semester", "MDA 208", "Audio Production", 3],
-      ["Diploma in Multimedia Arts and Design", "2nd Year", "2nd Semester", "ENT 101", "Entrepreneurship", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "1st Semester", "MDA 301", "Animation Principles", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "1st Semester", "MDA 302", "2D Animation", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "1st Semester", "MDA 303", "3D Modeling", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "1st Semester", "MDA 304", "Visual Effects", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "1st Semester", "MDA 305", "Storyboarding", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "1st Semester", "RES 101", "Multimedia Research", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "2nd Semester", "MDA 306", "3D Animation", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "2nd Semester", "MDA 307", "Game Art Fundamentals", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "2nd Semester", "WEB 201", "Web Development", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "2nd Semester", "PORT 101", "Portfolio Development", 3],
-      ["Diploma in Multimedia Arts and Design", "3rd Year", "2nd Semester", "CAP 301", "Capstone Proposal", 3],
-      ["Diploma in Multimedia Arts and Design", "4th Year", "1st Semester", "MDA 401", "Advanced Multimedia Production", 3],
-      ["Diploma in Multimedia Arts and Design", "4th Year", "1st Semester", "MDA 402", "Creative Project Management", 3],
-      ["Diploma in Multimedia Arts and Design", "4th Year", "1st Semester", "OJT 401", "Internship/OJT", 6],
-      ["Diploma in Multimedia Arts and Design", "4th Year", "2nd Semester", "CAP 401", "Capstone Project", 3],
-      ["Diploma in Multimedia Arts and Design", "4th Year", "2nd Semester", "OJT 402", "Internship II", 3],
-      ["Diploma in Multimedia Arts and Design", "4th Year", "2nd Semester", "MDA 403", "Portfolio Exhibition", 2],
-      ["Diploma in Multimedia Arts and Design", "4th Year", "2nd Semester", "CAREER 101", "Career Development", 2],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "1st Semester", "COM 101", "Purposive Communication", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "1st Semester", "MATH 101", "Mathematics in the Modern World", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "1st Semester", "IND 101", "Introduction to Industrial Education", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "1st Semester", "HOS 106", "Basic Cookery", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "1st Semester", "CS 101", "Computer Fundamentals", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "1st Semester", "PE 101", "Physical Fitness 1", 2],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "1st Semester", "NSTP 101", "National Service Training Program 1", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "2nd Semester", "PSY 101", "Understanding the Self", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "2nd Semester", "HIST 101", "Philippine History", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "2nd Semester", "HOS 107", "Food Preparation", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "2nd Semester", "HOS 103", "Housekeeping", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "2nd Semester", "HOS 108", "Basic Baking", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "2nd Semester", "PE 102", "Physical Fitness 2", 2],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "1st Year", "2nd Semester", "NSTP 102", "National Service Training Program 2", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "1st Semester", "HOS 209", "Commercial Cooking", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "1st Semester", "HOS 210", "Restaurant Service", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "1st Semester", "HOS 203", "Food Safety and HACCP", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "1st Semester", "NUTR 101", "Nutrition", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "1st Semester", "MATH 201", "Hospitality Mathematics", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "1st Semester", "ENT 101", "Entrepreneurship", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "2nd Semester", "HOS 211", "Front Office Operations", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "2nd Semester", "HOS 212", "Beverage Management", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "2nd Semester", "HOS 103", "Hotel Housekeeping", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "2nd Semester", "HOS 213", "Catering Services", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "2nd Semester", "MKT 101", "Hospitality Marketing", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "2nd Year", "2nd Semester", "EDU 101", "Educational Technology", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "1st Semester", "HOS 214", "Hotel Operations", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "1st Semester", "HOS 215", "Restaurant Management", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "1st Semester", "EDU 201", "Teaching Strategies in Technical Education", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "1st Semester", "EDU 202", "Assessment of Learning", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "1st Semester", "RES 101", "Hospitality Research", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "2nd Semester", "EDU 203", "Instructional Materials Development", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "2nd Semester", "HOS 216", "Hospitality Supervision", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "2nd Semester", "HRM 101", "Human Resource Management", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "2nd Semester", "FEAS 101", "Feasibility Study", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "3rd Year", "2nd Semester", "EDU 204", "Practice Teaching I", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "1st Semester", "EDU 205", "Practice Teaching II", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "1st Semester", "OJT 401", "Internship/OJT", 6],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "1st Semester", "HOS 217", "Hospitality Leadership", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "1st Semester", "IND 201", "School and Industry Partnership", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "2nd Semester", "CAP 401", "Capstone Project", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "2nd Semester", "IND 202", "Industry Immersion", 3],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "2nd Semester", "SEMINAR 201", "Seminar in Hospitality Education", 2],
-      ["Diploma in Industrial Education (Major in Hotel and Restaurant Services)", "4th Year", "2nd Semester", "CAREER 101", "Career Development", 2],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "1st Semester", "COM 101", "Purposive Communication", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "1st Semester", "IND 101", "Introduction to Industrial Education", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "1st Semester", "DRAW 101", "Basic Drawing", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "1st Semester", "CS 101", "Computer Fundamentals", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "1st Semester", "DES 101", "Design Principles", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "1st Semester", "PE 101", "Physical Fitness 1", 2],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "1st Semester", "NSTP 101", "National Service Training Program 1", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "2nd Semester", "PSY 101", "Understanding the Self", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "2nd Semester", "ART 101", "Art Appreciation", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "2nd Semester", "DES 103", "Graphic Design Fundamentals", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "2nd Semester", "MDA 104", "Digital Illustration", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "2nd Semester", "PE 102", "Physical Fitness 2", 2],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "1st Year", "2nd Semester", "NSTP 102", "National Service Training Program 2", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "1st Semester", "MDA 201", "Adobe Photoshop", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "1st Semester", "MDA 202", "Adobe Illustrator", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "1st Semester", "MDA 105", "Photography", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "1st Semester", "DES 102", "Typography", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "1st Semester", "EDU 101", "Educational Technology", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "2nd Semester", "MDA 206", "Motion Graphics", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "2nd Semester", "MDA 207", "Video Production", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "2nd Semester", "DES 202", "UI/UX Design", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "2nd Semester", "MDA 106", "Animation Fundamentals", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "2nd Year", "2nd Semester", "ENT 101", "Entrepreneurship", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "1st Semester", "MDA 303", "3D Modeling", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "1st Semester", "MDA 304", "Visual Communication", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "1st Semester", "MDA 305", "Multimedia Production", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "1st Semester", "EDU 201", "Teaching Strategies", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "1st Semester", "RES 101", "Multimedia Research", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "2nd Semester", "EDU 202", "Instructional Design", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "2nd Semester", "WEB 201", "Web Development", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "2nd Semester", "PORT 101", "Portfolio Development", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "2nd Semester", "EDU 203", "Practice Teaching I", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "3rd Year", "2nd Semester", "FEAS 101", "Feasibility Study", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "1st Semester", "EDU 204", "Practice Teaching II", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "1st Semester", "OJT 401", "Internship/OJT", 6],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "1st Semester", "MDA 205", "Multimedia Project Management", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "1st Semester", "IND 203", "Industry Collaboration", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "2nd Semester", "CAP 401", "Capstone Project", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "2nd Semester", "MDA 401", "Multimedia Portfolio Defense", 3],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "2nd Semester", "SEMINAR 301", "Seminar in Digital Media", 2],
-      ["Diploma in Industrial Education (Major in Multimedia Arts and Design)", "4th Year", "2nd Semester", "CAREER 101", "Career Development", 2],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "COM 101",
+        "Purposive Communication",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "MATH 101",
+        "Mathematics in the Modern World",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "HOS 101",
+        "Introduction to Hospitality Industry",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "HOS 102",
+        "Fundamentals of Food Service Operations",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "HOS 103",
+        "Basic Housekeeping Procedures",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "CS 101",
+        "Computer Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "PE 101",
+        "Physical Fitness 1",
+        2,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "1st Semester",
+        "NSTP 101",
+        "National Service Training Program 1",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "PSY 101",
+        "Understanding the Self",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "HIST 101",
+        "Readings in Philippine History",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "HOS 104",
+        "Front Office Operations",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "HOS 105",
+        "Food and Beverage Service",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "HOS 106",
+        "Basic Culinary Arts",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "HOS 107",
+        "Hospitality Computer Applications",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "PE 102",
+        "Physical Fitness 2",
+        2,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "1st Year",
+        "2nd Semester",
+        "NSTP 102",
+        "National Service Training Program 2",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "1st Semester",
+        "HOS 201",
+        "Kitchen Operations",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "1st Semester",
+        "HOS 202",
+        "Housekeeping Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "1st Semester",
+        "HOS 203",
+        "Food Safety and Sanitation",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "1st Semester",
+        "HOS 204",
+        "Event Planning Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "1st Semester",
+        "HOS 205",
+        "Customer Service Excellence",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "1st Semester",
+        "ACC 101",
+        "Hospitality Accounting",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "1st Semester",
+        "LANG 101",
+        "Foreign Language for Hospitality I",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 206",
+        "Restaurant Operations",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 207",
+        "Hotel Operations Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 208",
+        "Bartending and Beverage Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 209",
+        "Tourism Geography",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "2nd Semester",
+        "MKT 101",
+        "Hospitality Marketing",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "2nd Semester",
+        "LANG 102",
+        "Foreign Language for Hospitality II",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "2nd Year",
+        "2nd Semester",
+        "ENT 101",
+        "Entrepreneurship",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "1st Semester",
+        "HOS 301",
+        "Hospitality Human Resource Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "1st Semester",
+        "HOS 302",
+        "Banquet and Catering Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "1st Semester",
+        "MKT 301",
+        "Hospitality Sales and Marketing",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "1st Semester",
+        "HOS 303",
+        "Property Management Systems",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "1st Semester",
+        "HOS 304",
+        "Sustainable Hospitality",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "1st Semester",
+        "RES 101",
+        "Research Methods",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "2nd Semester",
+        "FIN 101",
+        "Hospitality Financial Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "2nd Semester",
+        "HOS 305",
+        "Resort Operations",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "2nd Semester",
+        "HOS 306",
+        "Hospitality Laws and Ethics",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "2nd Semester",
+        "HOS 307",
+        "Leadership and Supervision",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "2nd Semester",
+        "HOS 308",
+        "Events Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "3rd Year",
+        "2nd Semester",
+        "FEAS 101",
+        "Feasibility Study",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "1st Semester",
+        "HOS 401",
+        "Strategic Hospitality Management",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "1st Semester",
+        "HOS 402",
+        "Hospitality Innovation and Technology",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "1st Semester",
+        "HOS 403",
+        "Quality Assurance in Hospitality",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "1st Semester",
+        "OJT 401",
+        "Internship/OJT (300-600 Hours)",
+        6,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "2nd Semester",
+        "CAP 401",
+        "Capstone Project",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "2nd Semester",
+        "OJT 402",
+        "Internship II",
+        3,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "2nd Semester",
+        "SEMINAR 401",
+        "Seminar in Hospitality Trends",
+        2,
+      ],
+      [
+        "Diploma in Hospitality Services and Technology",
+        "4th Year",
+        "2nd Semester",
+        "CAREER 101",
+        "Career Development",
+        2,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "1st Semester",
+        "COM 101",
+        "Purposive Communication",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "1st Semester",
+        "MATH 101",
+        "Mathematics in the Modern World",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "1st Semester",
+        "TOUR 101",
+        "Introduction to Tourism",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "1st Semester",
+        "TOUR 102",
+        "Tourism Geography",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "1st Semester",
+        "CS 101",
+        "Computer Applications",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "1st Semester",
+        "PE 101",
+        "Physical Fitness 1",
+        2,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "1st Semester",
+        "NSTP 101",
+        "National Service Training Program 1",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "2nd Semester",
+        "PSY 101",
+        "Understanding the Self",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "2nd Semester",
+        "HIST 101",
+        "Philippine History",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "2nd Semester",
+        "TOUR 103",
+        "Tourism Principles",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "2nd Semester",
+        "TOUR 104",
+        "Customer Relations",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "2nd Semester",
+        "TOUR 105",
+        "Tour Guiding Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "2nd Semester",
+        "PE 102",
+        "Physical Fitness 2",
+        2,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "1st Year",
+        "2nd Semester",
+        "NSTP 102",
+        "National Service Training Program 2",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "1st Semester",
+        "TOUR 201",
+        "Airline Ticketing and Reservation Systems",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "1st Semester",
+        "TOUR 202",
+        "Travel Agency Operations",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "1st Semester",
+        "TOUR 203",
+        "Tour Packaging",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "1st Semester",
+        "TOUR 204",
+        "Tourism Marketing",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "1st Semester",
+        "ECON 101",
+        "Tourism Economics",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "1st Semester",
+        "LANG 101",
+        "Foreign Language I",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "2nd Semester",
+        "TOUR 205",
+        "Airport and Airline Operations",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "2nd Semester",
+        "TOUR 206",
+        "Sustainable Tourism",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "2nd Semester",
+        "TOUR 207",
+        "Tour Guiding Techniques",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "2nd Semester",
+        "TOUR 208",
+        "Event Tourism",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "2nd Semester",
+        "ENT 101",
+        "Entrepreneurship",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "2nd Year",
+        "2nd Semester",
+        "LANG 102",
+        "Foreign Language II",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "1st Semester",
+        "TOUR 301",
+        "International Tourism",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "1st Semester",
+        "TOUR 302",
+        "Ecotourism Management",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "1st Semester",
+        "TOUR 303",
+        "Cruise Operations",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "1st Semester",
+        "TOUR 304",
+        "Hospitality and Tourism Laws",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "1st Semester",
+        "RES 101",
+        "Tourism Research",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "2nd Semester",
+        "TOUR 305",
+        "Destination Management",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "2nd Semester",
+        "TOUR 306",
+        "MICE (Meetings, Incentives, Conferences and Exhibitions)",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "2nd Semester",
+        "TOUR 307",
+        "Tourism Planning",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "2nd Semester",
+        "STAT 101",
+        "Tourism Statistics",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "3rd Year",
+        "2nd Semester",
+        "FEAS 101",
+        "Feasibility Study",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "4th Year",
+        "1st Semester",
+        "TOUR 401",
+        "Tourism Management Strategies",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "4th Year",
+        "1st Semester",
+        "QM 101",
+        "Quality Management",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "4th Year",
+        "1st Semester",
+        "OJT 401",
+        "Internship/OJT",
+        6,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "4th Year",
+        "2nd Semester",
+        "CAP 401",
+        "Capstone Project",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "4th Year",
+        "2nd Semester",
+        "OJT 402",
+        "Internship II",
+        3,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "4th Year",
+        "2nd Semester",
+        "SEMINAR 401",
+        "Tourism Seminar",
+        2,
+      ],
+      [
+        "Diploma in Tourism and Travel Services",
+        "4th Year",
+        "2nd Semester",
+        "CAREER 101",
+        "Career Preparation",
+        2,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "COM 101",
+        "Purposive Communication",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "MDA 101",
+        "Introduction to Multimedia Arts",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "DRAW 101",
+        "Drawing Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "DES 101",
+        "Design Principles",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "CS 101",
+        "Computer Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "MDA 102",
+        "Digital Imaging",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "PE 101",
+        "Physical Fitness 1",
+        2,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "1st Semester",
+        "NSTP 101",
+        "National Service Training Program 1",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "2nd Semester",
+        "PSY 101",
+        "Understanding the Self",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "2nd Semester",
+        "ART 101",
+        "Art Appreciation",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "2nd Semester",
+        "DES 102",
+        "Typography",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "2nd Semester",
+        "DES 103",
+        "Graphic Design",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "2nd Semester",
+        "DES 104",
+        "Color Theory",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "2nd Semester",
+        "PE 102",
+        "Physical Fitness 2",
+        2,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "1st Year",
+        "2nd Semester",
+        "NSTP 102",
+        "National Service Training Program 2",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "1st Semester",
+        "MDA 201",
+        "Adobe Photoshop",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "1st Semester",
+        "MDA 202",
+        "Adobe Illustrator",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "1st Semester",
+        "MDA 203",
+        "Photography",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "1st Semester",
+        "DES 201",
+        "Branding and Identity Design",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "1st Semester",
+        "MDA 204",
+        "Digital Illustration",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "1st Semester",
+        "WEB 101",
+        "Web Design Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "2nd Semester",
+        "MDA 205",
+        "Adobe InDesign",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "2nd Semester",
+        "MDA 206",
+        "Motion Graphics",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "2nd Semester",
+        "MDA 207",
+        "Video Editing",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "2nd Semester",
+        "DES 202",
+        "UI/UX Design",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "2nd Semester",
+        "MDA 208",
+        "Audio Production",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "2nd Year",
+        "2nd Semester",
+        "ENT 101",
+        "Entrepreneurship",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "1st Semester",
+        "MDA 301",
+        "Animation Principles",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "1st Semester",
+        "MDA 302",
+        "2D Animation",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "1st Semester",
+        "MDA 303",
+        "3D Modeling",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "1st Semester",
+        "MDA 304",
+        "Visual Effects",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "1st Semester",
+        "MDA 305",
+        "Storyboarding",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "1st Semester",
+        "RES 101",
+        "Multimedia Research",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "2nd Semester",
+        "MDA 306",
+        "3D Animation",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "2nd Semester",
+        "MDA 307",
+        "Game Art Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "2nd Semester",
+        "WEB 201",
+        "Web Development",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "2nd Semester",
+        "PORT 101",
+        "Portfolio Development",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "3rd Year",
+        "2nd Semester",
+        "CAP 301",
+        "Capstone Proposal",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "4th Year",
+        "1st Semester",
+        "MDA 401",
+        "Advanced Multimedia Production",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "4th Year",
+        "1st Semester",
+        "MDA 402",
+        "Creative Project Management",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "4th Year",
+        "1st Semester",
+        "OJT 401",
+        "Internship/OJT",
+        6,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "4th Year",
+        "2nd Semester",
+        "CAP 401",
+        "Capstone Project",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "4th Year",
+        "2nd Semester",
+        "OJT 402",
+        "Internship II",
+        3,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "4th Year",
+        "2nd Semester",
+        "MDA 403",
+        "Portfolio Exhibition",
+        2,
+      ],
+      [
+        "Diploma in Multimedia Arts and Design",
+        "4th Year",
+        "2nd Semester",
+        "CAREER 101",
+        "Career Development",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "1st Semester",
+        "COM 101",
+        "Purposive Communication",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "1st Semester",
+        "MATH 101",
+        "Mathematics in the Modern World",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "1st Semester",
+        "IND 101",
+        "Introduction to Industrial Education",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "1st Semester",
+        "HOS 106",
+        "Basic Cookery",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "1st Semester",
+        "CS 101",
+        "Computer Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "1st Semester",
+        "PE 101",
+        "Physical Fitness 1",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "1st Semester",
+        "NSTP 101",
+        "National Service Training Program 1",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "2nd Semester",
+        "PSY 101",
+        "Understanding the Self",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "2nd Semester",
+        "HIST 101",
+        "Philippine History",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "2nd Semester",
+        "HOS 107",
+        "Food Preparation",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "2nd Semester",
+        "HOS 103",
+        "Housekeeping",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "2nd Semester",
+        "HOS 108",
+        "Basic Baking",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "2nd Semester",
+        "PE 102",
+        "Physical Fitness 2",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "1st Year",
+        "2nd Semester",
+        "NSTP 102",
+        "National Service Training Program 2",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "1st Semester",
+        "HOS 209",
+        "Commercial Cooking",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "1st Semester",
+        "HOS 210",
+        "Restaurant Service",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "1st Semester",
+        "HOS 203",
+        "Food Safety and HACCP",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "1st Semester",
+        "NUTR 101",
+        "Nutrition",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "1st Semester",
+        "MATH 201",
+        "Hospitality Mathematics",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "1st Semester",
+        "ENT 101",
+        "Entrepreneurship",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 211",
+        "Front Office Operations",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 212",
+        "Beverage Management",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 103",
+        "Hotel Housekeeping",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "2nd Semester",
+        "HOS 213",
+        "Catering Services",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "2nd Semester",
+        "MKT 101",
+        "Hospitality Marketing",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "2nd Year",
+        "2nd Semester",
+        "EDU 101",
+        "Educational Technology",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "1st Semester",
+        "HOS 214",
+        "Hotel Operations",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "1st Semester",
+        "HOS 215",
+        "Restaurant Management",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "1st Semester",
+        "EDU 201",
+        "Teaching Strategies in Technical Education",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "1st Semester",
+        "EDU 202",
+        "Assessment of Learning",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "1st Semester",
+        "RES 101",
+        "Hospitality Research",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "2nd Semester",
+        "EDU 203",
+        "Instructional Materials Development",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "2nd Semester",
+        "HOS 216",
+        "Hospitality Supervision",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "2nd Semester",
+        "HRM 101",
+        "Human Resource Management",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "2nd Semester",
+        "FEAS 101",
+        "Feasibility Study",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "3rd Year",
+        "2nd Semester",
+        "EDU 204",
+        "Practice Teaching I",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "1st Semester",
+        "EDU 205",
+        "Practice Teaching II",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "1st Semester",
+        "OJT 401",
+        "Internship/OJT",
+        6,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "1st Semester",
+        "HOS 217",
+        "Hospitality Leadership",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "1st Semester",
+        "IND 201",
+        "School and Industry Partnership",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "2nd Semester",
+        "CAP 401",
+        "Capstone Project",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "2nd Semester",
+        "IND 202",
+        "Industry Immersion",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "2nd Semester",
+        "SEMINAR 201",
+        "Seminar in Hospitality Education",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Hotel and Restaurant Services)",
+        "4th Year",
+        "2nd Semester",
+        "CAREER 101",
+        "Career Development",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "1st Semester",
+        "COM 101",
+        "Purposive Communication",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "1st Semester",
+        "IND 101",
+        "Introduction to Industrial Education",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "1st Semester",
+        "DRAW 101",
+        "Basic Drawing",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "1st Semester",
+        "CS 101",
+        "Computer Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "1st Semester",
+        "DES 101",
+        "Design Principles",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "1st Semester",
+        "PE 101",
+        "Physical Fitness 1",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "1st Semester",
+        "NSTP 101",
+        "National Service Training Program 1",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "2nd Semester",
+        "PSY 101",
+        "Understanding the Self",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "2nd Semester",
+        "ART 101",
+        "Art Appreciation",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "2nd Semester",
+        "DES 103",
+        "Graphic Design Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "2nd Semester",
+        "MDA 104",
+        "Digital Illustration",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "2nd Semester",
+        "PE 102",
+        "Physical Fitness 2",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "1st Year",
+        "2nd Semester",
+        "NSTP 102",
+        "National Service Training Program 2",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "1st Semester",
+        "MDA 201",
+        "Adobe Photoshop",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "1st Semester",
+        "MDA 202",
+        "Adobe Illustrator",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "1st Semester",
+        "MDA 105",
+        "Photography",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "1st Semester",
+        "DES 102",
+        "Typography",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "1st Semester",
+        "EDU 101",
+        "Educational Technology",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "2nd Semester",
+        "MDA 206",
+        "Motion Graphics",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "2nd Semester",
+        "MDA 207",
+        "Video Production",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "2nd Semester",
+        "DES 202",
+        "UI/UX Design",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "2nd Semester",
+        "MDA 106",
+        "Animation Fundamentals",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "2nd Year",
+        "2nd Semester",
+        "ENT 101",
+        "Entrepreneurship",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "1st Semester",
+        "MDA 303",
+        "3D Modeling",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "1st Semester",
+        "MDA 304",
+        "Visual Communication",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "1st Semester",
+        "MDA 305",
+        "Multimedia Production",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "1st Semester",
+        "EDU 201",
+        "Teaching Strategies",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "1st Semester",
+        "RES 101",
+        "Multimedia Research",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "2nd Semester",
+        "EDU 202",
+        "Instructional Design",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "2nd Semester",
+        "WEB 201",
+        "Web Development",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "2nd Semester",
+        "PORT 101",
+        "Portfolio Development",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "2nd Semester",
+        "EDU 203",
+        "Practice Teaching I",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "3rd Year",
+        "2nd Semester",
+        "FEAS 101",
+        "Feasibility Study",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "1st Semester",
+        "EDU 204",
+        "Practice Teaching II",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "1st Semester",
+        "OJT 401",
+        "Internship/OJT",
+        6,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "1st Semester",
+        "MDA 205",
+        "Multimedia Project Management",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "1st Semester",
+        "IND 203",
+        "Industry Collaboration",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "2nd Semester",
+        "CAP 401",
+        "Capstone Project",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "2nd Semester",
+        "MDA 401",
+        "Multimedia Portfolio Defense",
+        3,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "2nd Semester",
+        "SEMINAR 301",
+        "Seminar in Digital Media",
+        2,
+      ],
+      [
+        "Diploma in Industrial Education (Major in Multimedia Arts and Design)",
+        "4th Year",
+        "2nd Semester",
+        "CAREER 101",
+        "Career Development",
+        2,
+      ],
     ];
 
     // Step 1: Create all subjects (unique by code) from curriculumItems
@@ -1200,7 +3024,7 @@ export async function initDb(db) {
         await run(
           db,
           `INSERT INTO subjects (id, code, title, units, description) VALUES (?, ?, ?, ?, ?)`,
-          [id, code, title, Number(units), null]
+          [id, code, title, Number(units), null],
         );
       }
     }
@@ -1216,13 +3040,13 @@ export async function initDb(db) {
       const existing = await get(
         db,
         `SELECT id FROM curriculum WHERE programId = ? AND yearLevel = ? AND semester = ? AND subjectId = ?`,
-        [programId, yearLevel, semester, subjectId]
+        [programId, yearLevel, semester, subjectId],
       );
       if (!existing) {
         await run(
           db,
           `INSERT INTO curriculum (id, programId, yearLevel, semester, subjectId) VALUES (?, ?, ?, ?, ?)`,
-          [crypto.randomUUID(), programId, yearLevel, semester, subjectId]
+          [crypto.randomUUID(), programId, yearLevel, semester, subjectId],
         );
       }
     }
@@ -1238,19 +3062,70 @@ export async function initDb(db) {
       db,
       `INSERT INTO users (id, userId, username, email, password, firstName, lastName, role, status, createdAt, temporaryPassword)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [adminId, "ADM-00001", "admin", "admin@piat.edu.ph", adminPassword, "System", "Administrator", "admin", "active", now, "admin123"]
+      [
+        adminId,
+        "ADM-00001",
+        "admin",
+        "admin@piat.edu.ph",
+        adminPassword,
+        "System",
+        "Administrator",
+        "admin",
+        "active",
+        now,
+        "admin123",
+      ],
     );
     const defaultUsers = [
-      { id: crypto.randomUUID(), userId: "REG-00001", username: "registrar", email: "registrar@example.com", pass: "password", fname: "Maria", lname: "Santos", role: "registrar" },
-      { id: crypto.randomUUID(), userId: "FAC-00001", username: "faculty", email: "faculty@example.com", pass: "password", fname: "Ramon", lname: "Cruz", role: "faculty" },
-      { id: crypto.randomUUID(), userId: "STU-00001", username: "student", email: "student@example.com", pass: "password", fname: "Anna", lname: "Dela Cruz", role: "student" },
+      {
+        id: crypto.randomUUID(),
+        userId: "REG-00001",
+        username: "registrar",
+        email: "registrar@example.com",
+        pass: "password",
+        fname: "Maria",
+        lname: "Santos",
+        role: "registrar",
+      },
+      {
+        id: crypto.randomUUID(),
+        userId: "FAC-00001",
+        username: "faculty",
+        email: "faculty@example.com",
+        pass: "password",
+        fname: "Ramon",
+        lname: "Cruz",
+        role: "faculty",
+      },
+      {
+        id: crypto.randomUUID(),
+        userId: "STU-00001",
+        username: "student",
+        email: "student@example.com",
+        pass: "password",
+        fname: "Anna",
+        lname: "Dela Cruz",
+        role: "student",
+      },
     ];
     for (const u of defaultUsers) {
       await run(
         db,
         `INSERT INTO users (id, userId, username, email, password, firstName, lastName, role, status, createdAt, temporaryPassword)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [u.id, u.userId, u.username, u.email, hashSeedPassword(u.pass), u.fname, u.lname, u.role, "active", now, u.pass]
+        [
+          u.id,
+          u.userId,
+          u.username,
+          u.email,
+          hashSeedPassword(u.pass),
+          u.fname,
+          u.lname,
+          u.role,
+          "active",
+          now,
+          u.pass,
+        ],
       );
     }
   }
@@ -1272,7 +3147,7 @@ export async function initDb(db) {
       await run(
         db,
         `INSERT INTO settings (id, key, value, type, updatedAt) VALUES (?, ?, ?, ?, ?)`,
-        [crypto.randomUUID(), s.key, s.value, s.type, now]
+        [crypto.randomUUID(), s.key, s.value, s.type, now],
       );
     }
   }

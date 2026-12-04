@@ -295,6 +295,7 @@ export interface StudentRegistration {
     | "inactive"
     | "graduated"
     | "transferred";
+  hasRegistrationApplication?: boolean;
   submittedAt: number;
   reviewedAt?: number | null;
   reviewNote?: string | null;
@@ -393,6 +394,138 @@ export async function fetchStudents(status?: string): Promise<StudentRegistratio
   return requestAllPages<StudentRegistration>("/api/students", params);
 }
 
+export interface StudentApplication extends Omit<
+  StudentRegistration,
+  "program" | "yearLevel" | "semester" | "academicYear" | "status" | "submittedAt"
+> {
+  programId: string | null;
+  program: string | null;
+  yearLevel: string | null;
+  semesterId: string | null;
+  semester: string | null;
+  semesterCode: string | null;
+  academicYearId: string | null;
+  academicYear: string | null;
+  submittedAt: number | null;
+  status: string | null;
+  reviewNote: string | null;
+  isComplete: boolean;
+  missingFields: string[];
+}
+
+export type StudentApplicationPageSize = 10 | 25 | 50 | 100 | "all";
+
+export interface StudentApplicationFilters {
+  search?: string;
+  status?: string;
+  programId?: string;
+  yearLevel?: string;
+  academicYearId?: string;
+  semesterId?: string;
+  submittedFrom?: string;
+  submittedTo?: string;
+  sortBy?: "studentName" | "submittedAt" | "program" | "yearLevel" | "status";
+  sortDirection?: "asc" | "desc";
+}
+
+export interface StudentApplicationList {
+  data: StudentApplication[];
+  total: number;
+  page: number;
+  pageSize: number | "all";
+  totalPages: number;
+  statusCounts: Record<string, number>;
+  filterOptions: {
+    programs: { id: string; name: string }[];
+    yearLevels: string[];
+    academicYears: { id: string; code: string }[];
+    semesters: { id: string; name: string }[];
+  };
+}
+
+export interface StudentApplicationCounts {
+  total: number;
+  pending: number;
+  approved: number;
+  rejected: number;
+}
+
+export async function fetchStudentApplications(
+  filters: StudentApplicationFilters,
+  page: number,
+  pageSize: StudentApplicationPageSize,
+): Promise<StudentApplicationList> {
+  const params = new URLSearchParams({
+    page: String(page),
+    pageSize: String(pageSize),
+  });
+  for (const [key, value] of Object.entries(filters)) {
+    if (value) params.set(key, value);
+  }
+  return request<StudentApplicationList>(`/api/registrar/applications?${params}`);
+}
+
+export async function fetchRegistrarApplicationCounts(): Promise<StudentApplicationCounts> {
+  return request<StudentApplicationCounts>("/api/registrar/applications/counts");
+}
+
+export async function processStudentApplication(
+  applicationId: string,
+  action: "approve" | "reject",
+  reason?: string,
+  note?: string,
+): Promise<{ application: StudentApplication; message: string }> {
+  return request<{ application: StudentApplication; message: string }>(
+    `/api/registrar/applications/${encodeURIComponent(applicationId)}/action`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action, reason, note }),
+    },
+  );
+}
+
+export async function processStudentApplicationsBulk(
+  applicationIds: string[],
+  action: "approve" | "reject",
+  reason?: string,
+): Promise<{
+  successful: { id: string; studentId: string; status: string }[];
+  failed: { id: string; error: string; details?: string[] }[];
+}> {
+  return request<{
+    successful: { id: string; studentId: string; status: string }[];
+    failed: { id: string; error: string; details?: string[] }[];
+  }>("/api/registrar/applications/bulk", {
+    method: "POST",
+    body: JSON.stringify({ applicationIds, action, reason }),
+  });
+}
+
+export async function exportStudentApplicationsCsv(
+  filters: StudentApplicationFilters,
+): Promise<Blob> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value) params.set(key, value);
+  }
+  const storedSession =
+    typeof window !== "undefined" ? window.localStorage.getItem("piat-auth-user") : null;
+  const authUser = storedSession ? JSON.parse(storedSession) : null;
+  const response = await fetch(`${API_BASE}/api/registrar/applications/export?${params}`, {
+    headers: authUser?.token ? { Authorization: `Bearer ${authUser.token}` } : {},
+  });
+  if (!response.ok) {
+    let payload: { error?: string } | null = null;
+    try {
+      payload = await response.json();
+    } catch {
+      // The response may not contain JSON.
+    }
+    throw new ApiRequestError(payload?.error ?? response.statusText);
+  }
+  return response.blob();
+}
+
 export async function fetchStudentById(
   studentId: string,
   authToken?: string,
@@ -469,16 +602,19 @@ export interface UserAccount {
   temporaryPassword?: string;
   studentId?: string;
   token?: string;
-  program?: string;
-  yearLevel?: string;
-  semester?: string;
-  academicYear?: string;
+  program?: string | null;
+  yearLevel?: string | null;
+  semester?: string | null;
+  academicYear?: string | null;
+  section?: string | null;
   firstLoginAt?: number | null;
   lastLoginAt?: number | null;
 }
 
 export async function fetchUsers(role?: string): Promise<UserAccount[]> {
-  const query = role ? `?role=${encodeURIComponent(role)}` : "";
+  const params = new URLSearchParams({ limit: "all" });
+  if (role) params.set("role", role);
+  const query = `?${params}`;
   const response = await request<{ data: UserAccount[] }>(`/api/users${query}`);
   return response.data;
 }
@@ -730,6 +866,12 @@ export interface AcademicMetadata {
     status: string;
   }>;
   programs: Array<{ id: string; name: string }>;
+  currentContext: {
+    academicYearId: string;
+    academicYear: string;
+    semesterId: string;
+    semester: string;
+  } | null;
 }
 
 export async function fetchAcademicMetadata(): Promise<AcademicMetadata> {
@@ -1043,6 +1185,16 @@ export interface AdminAnalytics {
   registrars: number;
   subjectOfferings: number;
   studentsByProgram: { program: string; count: number }[];
+  studentsByYearLevel: { yearLevel: string; count: number }[];
+  approvedNotEnrolledByYearLevel: { yearLevel: string; count: number }[];
+  studentEnrollmentSummary: {
+    enrolled: number;
+    approvedNotEnrolled: number;
+    activeNotEnrolled: number;
+    pendingRegistrations: number;
+  };
+  academicYear: string | null;
+  semester: string | null;
 }
 
 export async function fetchAdminAnalytics(): Promise<AdminAnalytics> {
@@ -1060,17 +1212,59 @@ export async function updateUserApi(
 }
 
 // ---------- REPORTS ----------
-export async function fetchReportEnrollment(): Promise<any> {
-  return request<any>("/api/reports/enrollment");
+export type EnrollmentReportStatus = "enrolled" | "dropped" | "completed" | "all";
+
+export interface EnrollmentReportFilters {
+  academicYearId?: string;
+  semesterId?: string;
+  programId?: string;
+  status?: EnrollmentReportStatus;
+}
+
+export interface EnrollmentReport {
+  totalEnrolled: number;
+  subjectEnrollments: number;
+  byProgram: Record<string, number>;
+  byYear: Record<string, number>;
+  bySemester: Record<string, number>;
+  filters: {
+    academicYearId: string;
+    academicYear: string;
+    semesterId: string;
+    semester: string;
+    programId: string;
+    program: string;
+    status: EnrollmentReportStatus;
+  };
+}
+
+export async function fetchReportEnrollment(
+  filters: EnrollmentReportFilters = {},
+): Promise<EnrollmentReport> {
+  const params = new URLSearchParams();
+  if (filters.academicYearId) params.set("academicYearId", filters.academicYearId);
+  if (filters.semesterId) params.set("semesterId", filters.semesterId);
+  if (filters.programId) params.set("programId", filters.programId);
+  if (filters.status) params.set("status", filters.status);
+  const query = params.toString() ? `?${params.toString()}` : "";
+  return request<EnrollmentReport>(`/api/reports/enrollment${query}`);
 }
 
 export async function fetchReportFacultyLoad(): Promise<any[]> {
   return request<any[]>("/api/reports/faculty-load");
 }
 
-export async function fetchReportStudents(): Promise<any[]> {
-  const response = await request<{ data: any[] }>("/api/reports/students");
-  return response.data;
+export interface StudentReportEntry {
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  program: string | null;
+  yearLevel: string | null;
+  semester: string | null;
+}
+
+export async function fetchReportStudents(): Promise<StudentReportEntry[]> {
+  return request<StudentReportEntry[]>("/api/reports/students");
 }
 
 export async function fetchReportCurriculum(): Promise<any[]> {

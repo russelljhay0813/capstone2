@@ -48,6 +48,25 @@ export async function getAuthToken(): Promise<string | null> {
   return authData?.token ?? null;
 }
 
+export function isJwtExpired(token: string, nowSeconds = Date.now() / 1000): boolean {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return true;
+    const normalized = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(
+      decodeURIComponent(
+        Array.from(
+          atob(normalized + "=".repeat((4 - (normalized.length % 4)) % 4)),
+          (character) => `%${character.charCodeAt(0).toString(16).padStart(2, "0")}`,
+        ).join(""),
+      ),
+    ) as { exp?: number };
+    return typeof payload.exp !== "number" || payload.exp <= nowSeconds;
+  } catch {
+    return true;
+  }
+}
+
 export async function deleteAuthData(): Promise<void> {
   if (isWeb) {
     getWebStorage()?.removeItem(AUTH_KEY);

@@ -19,7 +19,29 @@ export default {
     scheme: "piatattendance",
     version: "1.0.0",
     icon: "./assets/icon.png",
+    plugins: [
+      "expo-asset",
+      "expo-font",
+      "expo-router",
+      "expo-secure-store",
+      "expo-splash-screen",
+      "expo-sqlite",
+      "expo-status-bar",
+    ],
+    splash: {
+      image: "./assets/splash.png",
+      resizeMode: "contain",
+      backgroundColor: "#ffffff",
+    },
     platforms: ["ios", "android", "web"],
+    ios: {
+      bundleIdentifier: "com.piat.attendance",
+      buildNumber: "1",
+      supportsTablet: false,
+      infoPlist: {
+        CFBundleDisplayName: "PIAT Attendance",
+      },
+    },
     android: {
       package: "com.piat.attendance",
       versionCode: 1,

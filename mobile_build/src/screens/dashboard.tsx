@@ -2,15 +2,15 @@ import { useEffect, useState } from "react";
 import { FlatList, StyleSheet, View } from "react-native";
 import { ActivityIndicator, Button, Card, Text } from "react-native-paper";
 import { useRouter } from "expo-router";
-import { getAuthData } from "../lib/storage";
-import { getTodayOfferings, getTotalStudentsForFaculty } from "../lib/db";
+import { getAuthData, type AuthData } from "../lib/storage";
+import { getTodayOfferings, getTotalStudentsForFaculty, type OfferingRecord } from "../lib/db";
 import { colors, MobileShell, SectionLabel } from "../components/MobileShell";
 import { useSyncStore } from "../lib/sync-store";
 
 export default function DashboardScreen() {
   const router = useRouter();
-  const [profile, setProfile] = useState<any>(null);
-  const [offerings, setOfferings] = useState<any[]>([]);
+  const [profile, setProfile] = useState<AuthData["user"] | null>(null);
+  const [offerings, setOfferings] = useState<OfferingRecord[]>([]);
   const [studentCount, setStudentCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const sync = useSyncStore();
@@ -18,7 +18,7 @@ export default function DashboardScreen() {
   useEffect(() => {
     getAuthData()
       .then(async (auth) => {
-        setProfile(auth?.user);
+        setProfile(auth?.user ?? null);
         if (auth?.user?.id) {
           setOfferings(await getTodayOfferings(auth.user.id));
           setStudentCount(await getTotalStudentsForFaculty(auth.user.id));

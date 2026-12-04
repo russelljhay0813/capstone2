@@ -206,6 +206,8 @@ test("registration validation distinguishes incomplete and complete submissions"
 });
 
 test("isolated backend enforces auth, ownership, idempotency, and record finalization", async () => {
+  let testFacultyId;
+  let otherFacultyId;
   const missingJwt = await request("GET", "/api/users");
   assert.equal(missingJwt.status, 401);
 
@@ -259,10 +261,7 @@ test("isolated backend enforces auth, ownership, idempotency, and record finaliz
   );
 
   assert.equal((await request("PUT", "/api/students/me/profile", {})).status, 401);
-  assert.equal(
-    (await request("PUT", "/api/students/me/profile", {}, adminToken)).status,
-    403,
-  );
+  assert.equal((await request("PUT", "/api/students/me/profile", {}, adminToken)).status, 403);
 
   const updatedProfile = await request(
     "PUT",
@@ -420,15 +419,43 @@ test("isolated backend enforces auth, ownership, idempotency, and record finaliz
 
   const db = openTestDatabase();
   const facultyRow = await dbGet(db, "SELECT id FROM faculty WHERE userId = ?", [testFaculty.id]);
+  const otherFacultyRow = await dbGet(db, "SELECT id FROM faculty WHERE userId = ?", [
+    otherFaculty.id,
+  ]);
   const otherOffering = await dbGet(db, "SELECT id FROM subjectOfferings WHERE id != ? LIMIT 1", [
     selectedOffering.id,
   ]);
-  assert.ok(facultyRow && otherOffering);
+  assert.ok(facultyRow && otherFacultyRow && otherOffering);
+  testFacultyId = facultyRow.id;
+  otherFacultyId = otherFacultyRow.id;
   await dbRun(db, "UPDATE subjectOfferings SET facultyId = ? WHERE id = ?", [
     facultyRow.id,
     selectedOffering.id,
   ]);
   await closeDatabase(db);
+
+  const revokeDb = openTestDatabase();
+  await dbRun(revokeDb, "UPDATE subjectOfferings SET facultyId = ? WHERE id = ?", [
+    otherFacultyId,
+    selectedOffering.id,
+  ]);
+  await closeDatabase(revokeDb);
+  const revokedRoster = await request(
+    "GET",
+    `/api/faculty/subjects/${selectedOffering.id}/students`,
+    undefined,
+    await (async () => {
+      const loginResponse = await login(testFaculty.email);
+      return loginResponse.data.token;
+    })(),
+  );
+  assert.equal(revokedRoster.status, 403);
+  const restoredDb = openTestDatabase();
+  await dbRun(restoredDb, "UPDATE subjectOfferings SET facultyId = ? WHERE id = ?", [
+    testFacultyId,
+    selectedOffering.id,
+  ]);
+  await closeDatabase(restoredDb);
 
   const enrollment = await request(
     "POST",
@@ -463,7 +490,14 @@ test("isolated backend enforces auth, ownership, idempotency, and record finaliz
     (student) => student.studentId === testStudent.studentId,
   );
   assert.ok(eligibleStudent, "approved enrolled students should appear in re-enrollment");
-  for (const field of ["firstName", "lastName", "program", "yearLevel", "semester", "academicYear"]) {
+  for (const field of [
+    "firstName",
+    "lastName",
+    "program",
+    "yearLevel",
+    "semester",
+    "academicYear",
+  ]) {
     assert.equal(typeof eligibleStudent[field], "string", `${field} should be populated`);
     assert.ok(eligibleStudent[field].length > 0, `${field} should not be blank`);
   }
@@ -543,6 +577,64 @@ test("isolated backend enforces auth, ownership, idempotency, and record finaliz
   );
   await closeDatabase(attendanceDb);
   assert.equal(duplicateCount.count, 1);
+
+  const conflictRowDb = openTestDatabase();
+  const conflictRow = await dbGet(
+    conflictRowDb,
+    `SELECT updatedAt FROM attendance
+     WHERE studentId = (SELECT id FROM students WHERE studentId = ?)
+       AND subjectOfferingId = ? AND date = ?`,
+    [testStudent.studentId, selectedOffering.id, "2026-10-04"],
+  );
+  await closeDatabase(conflictRowDb);
+  assert.ok(Number(conflictRow.updatedAt) > 0);
+
+  const webCorrection = await request(
+    "POST",
+    "/api/attendance",
+    {
+      studentId: testStudent.studentId,
+      subjectOfferingId: selectedOffering.id,
+      date: "2026-10-04",
+      status: "late",
+      baseUpdatedAt: conflictRow.updatedAt,
+    },
+    facultyLogin.data.token,
+  );
+  assert.equal(webCorrection.status, 200, JSON.stringify(webCorrection.data));
+
+  const staleUpload = await request(
+    "POST",
+    "/api/attendance/bulk",
+    {
+      records: [
+        {
+          localId: "stale-offline-attendance",
+          studentId: testStudent.studentId,
+          subjectOfferingId: selectedOffering.id,
+          date: "2026-10-04",
+          status: "present",
+          baseUpdatedAt: conflictRow.updatedAt,
+        },
+      ],
+    },
+    facultyLogin.data.token,
+  );
+  assert.equal(staleUpload.status, 200);
+  assert.equal(staleUpload.data[0].code, "ATTENDANCE_CONFLICT");
+  assert.equal(staleUpload.data[0].status, "failed");
+  assert.equal(staleUpload.data[0].serverStatus, "late");
+
+  const conflictPreservedDb = openTestDatabase();
+  const preserved = await dbGet(
+    conflictPreservedDb,
+    `SELECT status FROM attendance
+     WHERE studentId = (SELECT id FROM students WHERE studentId = ?)
+       AND subjectOfferingId = ? AND date = ?`,
+    [testStudent.studentId, selectedOffering.id, "2026-10-04"],
+  );
+  await closeDatabase(conflictPreservedDb);
+  assert.equal(preserved.status, "late");
   const partialBulk = await request(
     "POST",
     "/api/attendance/bulk",
@@ -564,11 +656,7 @@ test("isolated backend enforces auth, ownership, idempotency, and record finaliz
   assert.equal(partialBulk.data[0].status, "created");
   assert.equal(partialBulk.data[0].localId, "offline-attendance-partial-1");
   assert.equal(partialBulk.data[1].status, "failed");
-  const unauthenticatedBulk = await request(
-    "POST",
-    "/api/attendance/bulk",
-    offlineAttendance,
-  );
+  const unauthenticatedBulk = await request("POST", "/api/attendance/bulk", offlineAttendance);
   assert.equal(unauthenticatedBulk.status, 401);
   const invalidAttendance = await request(
     "POST",
@@ -672,7 +760,11 @@ test("isolated backend enforces auth, ownership, idempotency, and record finaliz
     email: `profile.${testStudent.studentId}@example.test`,
     password: testPassword,
   });
-  assert.equal(reloginAfterProfileChange.status, 200, JSON.stringify(reloginAfterProfileChange.data));
+  assert.equal(
+    reloginAfterProfileChange.status,
+    200,
+    JSON.stringify(reloginAfterProfileChange.data),
+  );
   assert.equal(reloginAfterProfileChange.data.address, "12 Profile Road");
 });
 
@@ -688,6 +780,8 @@ test("administrator analytics uses database-backed counts and enforces administr
   );
   assert.equal(studentDenied.status, 403);
 
+  const applicationStudent = await createAccount("student", "Analytics", "Application");
+  const unprofiledFacultyAccount = await createAccount("faculty", "Analytics", "Account");
   const scenarioDb = openTestDatabase();
   await dbRun(scenarioDb, "UPDATE students SET status = 'approved' WHERE studentId = ?", [
     otherStudent.studentId,
@@ -708,14 +802,56 @@ test("administrator analytics uses database-backed counts and enforces administr
   await dbRun(scenarioDb, "UPDATE users SET status = 'inactive' WHERE id = ?", [
     inactiveStudentAccount.id,
   ]);
+  const applicationStudentProfile = await dbGet(
+    scenarioDb,
+    "SELECT id FROM students WHERE studentId = ?",
+    [applicationStudent.studentId],
+  );
+  assert.ok(applicationStudentProfile);
+  await dbRun(scenarioDb, "UPDATE students SET status = 'approved' WHERE id = ?", [
+    applicationStudentProfile.id,
+  ]);
+  const applicationContext = await dbGet(
+    scenarioDb,
+    `SELECT sec.programId, sec.yearLevel, o.semesterId, o.academicYearId, p.name AS program, sem.name AS semester
+     FROM subjectOfferings o
+     JOIN sections sec ON sec.id = o.sectionId
+     JOIN programs p ON p.id = sec.programId
+     JOIN semesters sem ON sem.id = o.semesterId
+     LIMIT 1`,
+  );
+  assert.ok(
+    applicationContext,
+    "the isolated database copy must contain an offering with program context",
+  );
+  await dbRun(
+    scenarioDb,
+    `INSERT INTO studentRegistrationApplications
+     (studentId, programId, yearLevel, semesterId, academicYearId, submittedAt)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [
+      applicationStudentProfile.id,
+      applicationContext.programId,
+      applicationContext.yearLevel,
+      applicationContext.semesterId,
+      applicationContext.academicYearId,
+      Date.now(),
+    ],
+  );
+  await dbRun(scenarioDb, "DELETE FROM faculty WHERE userId = ?", [unprofiledFacultyAccount.id]);
   await closeDatabase(scenarioDb);
 
   const analyticsResponse = await request("GET", "/api/dashboard/analytics", undefined, adminToken);
   assert.equal(analyticsResponse.status, 200);
   assert.deepEqual(Object.keys(analyticsResponse.data).sort(), [
+    "academicYear",
     "activeFaculty",
+    "approvedNotEnrolledByYearLevel",
     "registrars",
+    "semester",
+    "studentEnrollmentSummary",
     "studentsByProgram",
+    "studentsByYearLevel",
     "subjectOfferings",
     "totalStudents",
   ]);
@@ -734,6 +870,26 @@ test("administrator analytics uses database-backed counts and enforces administr
     programNames.sort(),
   );
   assert.ok(analytics.studentsByProgram.every((entry) => Number.isInteger(entry.count)));
+  assert.deepEqual(
+    analytics.studentsByYearLevel.map((entry) => entry.yearLevel),
+    ["1st Year", "2nd Year", "3rd Year", "4th Year", "Unassigned"],
+  );
+  assert.ok(analytics.studentsByYearLevel.every((entry) => Number.isInteger(entry.count)));
+  assert.equal(
+    analytics.studentsByYearLevel.reduce((sum, entry) => sum + entry.count, 0),
+    analytics.studentEnrollmentSummary.enrolled,
+  );
+  assert.equal(
+    analytics.approvedNotEnrolledByYearLevel.reduce((sum, entry) => sum + entry.count, 0),
+    analytics.studentEnrollmentSummary.approvedNotEnrolled,
+  );
+  assert.equal(
+    analytics.studentEnrollmentSummary.enrolled +
+      analytics.studentEnrollmentSummary.approvedNotEnrolled +
+      analytics.studentEnrollmentSummary.activeNotEnrolled,
+    analytics.totalStudents,
+  );
+  assert.ok(Number.isInteger(analytics.studentEnrollmentSummary.pendingRegistrations));
   assert.equal(
     analytics.studentsByProgram.reduce((sum, entry) => sum + entry.count, 0),
     analytics.totalStudents,
@@ -743,11 +899,30 @@ test("administrator analytics uses database-backed counts and enforces administr
     1,
     "approved students without an enrolled program must be assigned to Unassigned",
   );
+  const applicationProgramCount = analytics.studentsByProgram.find(
+    (entry) => entry.program === applicationContext.program,
+  )?.count;
+  assert.ok(
+    applicationProgramCount >= 1,
+    "approved students with a registration application must be counted under its program",
+  );
   assert.ok(
     analytics.studentsByProgram.every(
       (entry) => Object.keys(entry).sort().join(",") === "count,program",
     ),
     "analytics must not expose student-level information",
+  );
+  assert.ok(
+    analytics.studentsByYearLevel.every(
+      (entry) => Object.keys(entry).sort().join(",") === "count,yearLevel",
+    ),
+    "year-level analytics must not expose student-level information",
+  );
+  assert.ok(
+    analytics.approvedNotEnrolledByYearLevel.every(
+      (entry) => Object.keys(entry).sort().join(",") === "count,yearLevel",
+    ),
+    "approved applicant year-level analytics must not expose student-level information",
   );
 
   const db = openTestDatabase();
@@ -758,9 +933,9 @@ test("administrator analytics uses database-backed counts and enforces administr
         FROM students s JOIN users u ON u.id = s.userId
         WHERE s.status IN ('approved', 'active')
           AND u.role = 'student' AND u.status = 'active') AS totalStudents,
-       (SELECT COUNT(DISTINCT f.id)
-        FROM faculty f JOIN users u ON u.id = f.userId
-        WHERE f.status = 'active' AND u.role = 'faculty' AND u.status = 'active') AS activeFaculty,
+       (SELECT COUNT(DISTINCT u.id)
+        FROM users u
+        WHERE u.role = 'faculty' AND u.status = 'active') AS activeFaculty,
        (SELECT COUNT(DISTINCT u.id)
         FROM users u WHERE u.role = 'registrar' AND u.status = 'active') AS registrars,
        (SELECT COUNT(DISTINCT o.id)
@@ -790,7 +965,24 @@ test("administrator analytics uses database-backed counts and enforces administr
   assert.equal(adminDashboard.data.activeOfferings, analytics.subjectOfferings);
   assert.equal(registrarDashboard.data.activeStudents, analytics.totalStudents);
   assert.equal(registrarDashboard.data.totalSubjects, analytics.subjectOfferings);
+  assert.ok(Array.isArray(studentReport.data));
   assert.equal(studentReport.data.length, analytics.totalStudents);
+  const applicationStudentReport = studentReport.data.find(
+    (student) => student.studentId === applicationStudent.studentId,
+  );
+  assert.ok(applicationStudentReport);
+  assert.deepEqual(
+    {
+      program: applicationStudentReport.program,
+      yearLevel: applicationStudentReport.yearLevel,
+      semester: applicationStudentReport.semester,
+    },
+    {
+      program: applicationContext.program,
+      yearLevel: applicationContext.yearLevel,
+      semester: applicationContext.semester,
+    },
+  );
   assert.deepEqual(refreshed.data, analytics);
   assert.equal(
     Object.values(enrollmentReport.data.byProgram).reduce((sum, count) => sum + count, 0),

@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Check, Clipboard, Plus, Search, UserCheck, UserX } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,14 +10,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  createUser,
-  toggleUserStatus,
-  updateUser,
-  useUsers,
-  type UserRole,
-} from "@/lib/users-store";
-import type { UserAccount } from "@/lib/api";
+import { createUser, toggleUserStatus, updateUser, type UserRole } from "@/lib/users-store";
+import { fetchUsers, type UserAccount } from "@/lib/api";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/dashboard/admin/users")({ component: UsersPage });
@@ -31,12 +25,17 @@ const roles: Array<{ value: UserRole | "all"; label: string }> = [
 ];
 
 function UsersPage() {
-  const users = useUsers();
+  const [users, setUsers] = useState<UserAccount[]>([]);
+  const [usersLoading, setUsersLoading] = useState(true);
+  const [usersError, setUsersError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [role, setRole] = useState<UserRole | "all">("all");
   const [status, setStatus] = useState<"all" | UserAccount["status"]>("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number | "all">(25);
   const [showForm, setShowForm] = useState(false);
   const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
+  const [viewingUser, setViewingUser] = useState<UserAccount | null>(null);
   const [saving, setSaving] = useState(false);
   const [createdCredentials, setCreatedCredentials] = useState<{
     staffId?: string;
@@ -51,7 +50,37 @@ function UsersPage() {
     lastName: "",
     email: "",
   });
-  const [editForm, setEditForm] = useState({ firstName: "", middleName: "", lastName: "", email: "" });
+  const [editForm, setEditForm] = useState({
+    firstName: "",
+    middleName: "",
+    lastName: "",
+    email: "",
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshUsers = async () => {
+      setUsersLoading(true);
+      setUsersError(null);
+      try {
+        const accounts = await fetchUsers();
+        if (!cancelled) setUsers(accounts);
+      } catch (error: unknown) {
+        if (!cancelled) {
+          setUsersError(error instanceof Error ? error.message : "Unable to load user accounts.");
+        }
+      } finally {
+        if (!cancelled) setUsersLoading(false);
+      }
+    };
+
+    void refreshUsers();
+    window.addEventListener("bwest:users-changed", refreshUsers);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("bwest:users-changed", refreshUsers);
+    };
+  }, []);
 
   const filteredUsers = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -60,12 +89,34 @@ function UsersPage() {
       const matchesStatus = status === "all" || user.status === status;
       const matchesSearch =
         !query ||
-        [user.firstName, user.lastName, user.email, user.username, user.userId]
+        [
+          user.firstName,
+          user.middleName,
+          user.lastName,
+          user.email,
+          user.username,
+          user.userId,
+          user.studentId,
+        ]
           .filter(Boolean)
-          .some((value) => value.toLowerCase().includes(query));
+          .some((value) => value?.toLowerCase().includes(query));
       return matchesRole && matchesStatus && matchesSearch;
     });
   }, [role, search, status, users]);
+  const totalStudentAccounts = useMemo(
+    () => users.filter((user) => user.role === "student").length,
+    [users],
+  );
+  const pageCount =
+    pageSize === "all" ? 1 : Math.max(1, Math.ceil(filteredUsers.length / pageSize));
+  const visibleUsers =
+    pageSize === "all"
+      ? filteredUsers
+      : filteredUsers.slice((page - 1) * pageSize, page * pageSize);
+
+  useEffect(() => {
+    if (page > pageCount) setPage(pageCount);
+  }, [page, pageCount]);
 
   const submitUser = async () => {
     if (!form.firstName.trim() || !form.lastName.trim()) {
@@ -83,7 +134,8 @@ function UsersPage() {
       setForm({ role: "student", firstName: "", lastName: "", email: "" });
       setShowForm(false);
       setCreatedCredentials({
-        staffId: created.role === "faculty" || created.role === "registrar" ? created.userId : undefined,
+        staffId:
+          created.role === "faculty" || created.role === "registrar" ? created.userId : undefined,
         studentId: created.studentId,
         username: created.username,
         password: created.temporaryPassword,
@@ -195,6 +247,11 @@ function UsersPage() {
           </Button>
         </div>
       )}
+      {usersError && (
+        <p className="text-sm text-destructive" role="alert">
+          Unable to load user accounts: {usersError}
+        </p>
+      )}
       <div className="flex flex-col gap-3 sm:flex-row">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -202,14 +259,20 @@ function UsersPage() {
             className="w-full rounded-lg border bg-background py-2 pl-9 pr-3 text-sm"
             placeholder="Search users"
             value={search}
-            onChange={(event) => setSearch(event.target.value)}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
           />
         </div>
         <select
           aria-label="Filter by role"
           className="rounded-lg border bg-background px-3 py-2 text-sm"
           value={role}
-          onChange={(event) => setRole(event.target.value as UserRole | "all")}
+          onChange={(event) => {
+            setRole(event.target.value as UserRole | "all");
+            setPage(1);
+          }}
         >
           {roles.map((item) => (
             <option key={item.value} value={item.value}>
@@ -221,7 +284,10 @@ function UsersPage() {
           aria-label="User status"
           className="rounded-lg border bg-background px-3 py-2 text-sm"
           value={status}
-          onChange={(event) => setStatus(event.target.value as "all" | UserAccount["status"])}
+          onChange={(event) => {
+            setStatus(event.target.value as "all" | UserAccount["status"]);
+            setPage(1);
+          }}
         >
           <option value="all">All statuses</option>
           <option value="active">Active</option>
@@ -240,14 +306,19 @@ function UsersPage() {
               </tr>
             </thead>
             <tbody className="divide-y">
-              {filteredUsers.map((user) => (
+              {visibleUsers.map((user) => (
                 <tr key={user.id} className="hover:bg-muted/20">
                   <td className="px-4 py-3">
                     <div className="font-medium">
-                      {user.firstName} {user.lastName}
+                      {user.firstName} {user.middleName ? `${user.middleName} ` : ""}
+                      {user.lastName}
                     </div>
                     <div className="text-xs text-muted-foreground">
-                      {user.studentId || (user.role === "faculty" || user.role === "registrar" ? user.userId : user.email || user.username)}
+                      {user.role === "student"
+                        ? `Student ID: ${user.studentId || "Not available"}`
+                        : user.role === "faculty" || user.role === "registrar"
+                          ? user.userId
+                          : user.email || user.username}
                     </div>
                   </td>
                   <td className="px-4 py-3 capitalize">{user.role}</td>
@@ -260,6 +331,11 @@ function UsersPage() {
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex justify-end gap-2">
+                      {user.role === "student" && (
+                        <Button variant="outline" size="sm" onClick={() => setViewingUser(user)}>
+                          View details
+                        </Button>
+                      )}
                       <Button variant="outline" size="sm" onClick={() => openEdit(user)}>
                         Edit
                       </Button>
@@ -278,18 +354,136 @@ function UsersPage() {
             </tbody>
           </table>
         </div>
-        {filteredUsers.length === 0 && (
+        {!usersLoading && !usersError && filteredUsers.length === 0 && (
           <p className="px-4 py-12 text-center text-sm text-muted-foreground">
             No users match the current filters.
           </p>
         )}
+        {usersLoading && users.length === 0 && (
+          <p className="px-4 py-12 text-center text-sm text-muted-foreground">
+            Loading user accounts…
+          </p>
+        )}
       </div>
+      <div className="flex flex-col gap-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-muted-foreground" aria-live="polite">
+          Showing{" "}
+          {filteredUsers.length === 0 ? 0 : pageSize === "all" ? 1 : (page - 1) * pageSize + 1}–
+          {pageSize === "all"
+            ? filteredUsers.length
+            : Math.min(page * pageSize, filteredUsers.length)}{" "}
+          of {filteredUsers.length} matching accounts · {totalStudentAccounts} student accounts
+          total
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <label htmlFor="user-page-size" className="text-muted-foreground">
+            Rows per page
+          </label>
+          <select
+            id="user-page-size"
+            aria-label="Rows per page"
+            className="rounded-lg border bg-background px-2 py-1.5"
+            value={pageSize}
+            onChange={(event) => {
+              const value = event.target.value;
+              setPageSize(value === "all" ? "all" : Number(value));
+              setPage(1);
+            }}
+          >
+            <option value="25">25</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="all">All</option>
+          </select>
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label="Previous users page"
+            disabled={page <= 1 || pageSize === "all"}
+            onClick={() => setPage((current) => Math.max(1, current - 1))}
+          >
+            Previous
+          </Button>
+          <span className="min-w-16 text-center text-muted-foreground">
+            Page {page} of {pageCount}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label="Next users page"
+            disabled={page >= pageCount || pageSize === "all"}
+            onClick={() => setPage((current) => Math.min(pageCount, current + 1))}
+          >
+            Next
+          </Button>
+        </div>
+      </div>
+      <Dialog open={viewingUser !== null} onOpenChange={(open) => !open && setViewingUser(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Student Details</DialogTitle>
+            <DialogDescription>
+              Current student account and enrollment information.
+            </DialogDescription>
+          </DialogHeader>
+          {viewingUser && (
+            <dl className="grid gap-3 rounded-lg border bg-muted/20 p-4 text-sm sm:grid-cols-2">
+              <div>
+                <dt className="text-muted-foreground">Student</dt>
+                <dd className="font-medium">
+                  {viewingUser.firstName}{" "}
+                  {viewingUser.middleName ? `${viewingUser.middleName} ` : ""}
+                  {viewingUser.lastName}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Student ID</dt>
+                <dd className="font-medium">{viewingUser.studentId || "Not available"}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Email address</dt>
+                <dd className="break-all font-medium">{viewingUser.email}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Account status</dt>
+                <dd className="font-medium capitalize">{viewingUser.status}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Enrolled program</dt>
+                <dd className="font-medium">{viewingUser.program || "Not yet assigned"}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Current year level</dt>
+                <dd className="font-medium">{viewingUser.yearLevel || "Not yet assigned"}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Current academic year</dt>
+                <dd className="font-medium">
+                  {viewingUser.academicYear?.replace("-", "–") || "Not yet assigned"}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Current semester</dt>
+                <dd className="font-medium">{viewingUser.semester || "Not yet assigned"}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Section</dt>
+                <dd className="font-medium">{viewingUser.section || "Not yet assigned"}</dd>
+              </div>
+            </dl>
+          )}
+          <DialogFooter>
+            <Button onClick={() => setViewingUser(null)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={editingUser !== null} onOpenChange={(open) => !open && setEditingUser(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Edit Account</DialogTitle>
             <DialogDescription>
-              Update the account identity fields. Passwords are managed separately and are never displayed here.
+              Update the account identity fields. Passwords are managed separately and are never
+              displayed here.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -320,8 +514,12 @@ function UsersPage() {
             />
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEditingUser(null)} disabled={saving}>Cancel</Button>
-            <Button onClick={saveEdit} disabled={saving}>{saving ? "Saving..." : "Save changes"}</Button>
+            <Button variant="outline" onClick={() => setEditingUser(null)} disabled={saving}>
+              Cancel
+            </Button>
+            <Button onClick={saveEdit} disabled={saving}>
+              {saving ? "Saving..." : "Save changes"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

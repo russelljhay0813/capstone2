@@ -1,0 +1,471 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import sqlite3 from "sqlite3";
+import jwt from "jsonwebtoken";
+import { after, before, test } from "node:test";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const backendDir = path.resolve(here, "..");
+const sourceDatabase = path.resolve(backendDir, "..", "database", "piat.db");
+const jwtSecret = "piat_enrollment_report_test_secret_for_isolated_database";
+let tempDir;
+let databasePath;
+let baseUrl;
+let serverProcess;
+let adminToken;
+let registrarToken;
+let studentToken;
+let fixture;
+let backendOutput = "";
+
+function openTestDatabase() {
+  return new sqlite3.Database(databasePath);
+}
+
+function dbGet(db, sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.get(sql, params, (error, row) => (error ? reject(error) : resolve(row)));
+  });
+}
+
+function dbRun(db, sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.run(sql, params, function onRun(error) {
+      if (error) reject(error);
+      else resolve(this);
+    });
+  });
+}
+
+function closeDatabase(db) {
+  return new Promise((resolve, reject) => {
+    db.close((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+async function findFreePort() {
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = server.address();
+  await new Promise((resolve, reject) =>
+    server.close((error) => (error ? reject(error) : resolve())),
+  );
+  return port;
+}
+
+async function request(route, token) {
+  try {
+    const response = await fetch(`${baseUrl}${route}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    const text = await response.text();
+    let data;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
+    return { status: response.status, data };
+  } catch (error) {
+    throw new Error(`${error.message}\nIsolated backend output:\n${backendOutput}`);
+  }
+}
+
+function enrollmentReport(filters = {}, token = adminToken) {
+  const params = new URLSearchParams(filters);
+  return request(`/api/reports/enrollment${params.size ? `?${params.toString()}` : ""}`, token);
+}
+
+async function waitForBackend() {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (serverProcess.exitCode !== null) {
+      throw new Error(`Isolated backend exited before readiness (code ${serverProcess.exitCode})`);
+    }
+    try {
+      const response = await fetch(`${baseUrl}/api/users`);
+      if (response.status === 401) return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  throw new Error("Isolated report backend did not become ready");
+}
+
+async function insertAcademicFixtures(db) {
+  const prefix = `report-${crypto.randomUUID()}`;
+  const timestamp = Date.now();
+  const yearId = `${prefix}-year-current`;
+  const historicalYearId = `${prefix}-year-historical`;
+  const semesterOneId = `${prefix}-semester-one`;
+  const semesterTwoId = `${prefix}-semester-two`;
+  const historicalSemesterId = `${prefix}-semester-historical`;
+  const programAId = `${prefix}-program-a`;
+  const programBId = `${prefix}-program-b`;
+  const userIds = Array.from({ length: 7 }, (_, index) => `${prefix}-user-${index + 1}`);
+  const studentIds = Array.from({ length: 7 }, (_, index) => `${prefix}-student-${index + 1}`);
+  const studentNumbers = Array.from({ length: 7 }, (_, index) => `${prefix}-number-${index + 1}`);
+  const adminId = `${prefix}-admin`;
+  const registrarId = `${prefix}-registrar`;
+
+  await dbRun(
+    db,
+    `INSERT INTO academicYears (id, code, name, status, createdAt)
+     VALUES (?, ?, ?, 'active', ?), (?, ?, ?, 'active', ?)`,
+    [
+      yearId,
+      `${prefix}-AY`,
+      `${prefix} Academic Year`,
+      timestamp,
+      historicalYearId,
+      `${prefix}-HIST`,
+      `${prefix} Historical Year`,
+      timestamp,
+    ],
+  );
+  await dbRun(
+    db,
+    `INSERT INTO semesters (id, code, name, sequence, academicYearId, status, createdAt)
+     VALUES (?, ?, 'Report First Semester', 1, ?, 'active', ?),
+            (?, ?, 'Report Second Semester', 2, ?, 'active', ?),
+            (?, ?, 'Report First Semester', 1, ?, 'active', ?)`,
+    [
+      semesterOneId,
+      `${prefix}-S1`,
+      yearId,
+      timestamp,
+      semesterTwoId,
+      `${prefix}-S2`,
+      yearId,
+      timestamp,
+      historicalSemesterId,
+      `${prefix}-HS1`,
+      historicalYearId,
+      timestamp,
+    ],
+  );
+  await dbRun(
+    db,
+    `INSERT INTO programs (id, name, status, createdAt)
+     VALUES (?, ?, 'active', ?), (?, ?, 'active', ?)`,
+    [programAId, `${prefix} Program A`, timestamp, programBId, `${prefix} Program B`, timestamp],
+  );
+
+  const subject = await dbGet(db, "SELECT id FROM subjects ORDER BY id LIMIT 1");
+  assert.ok(subject, "isolated database copy must contain a subject for offering fixtures");
+
+  const accounts = [
+    { id: adminId, role: "admin", status: "active" },
+    { id: registrarId, role: "registrar", status: "active" },
+    ...userIds.map((id) => ({ id, role: "student", status: "active" })),
+  ];
+  for (const [index, account] of accounts.entries()) {
+    await dbRun(
+      db,
+      `INSERT INTO users
+        (id, userId, username, email, password, firstName, lastName, role, status, createdAt)
+       VALUES (?, ?, ?, ?, 'fixture-password-hash', ?, 'Report Test', ?, ?, ?)`,
+      [
+        account.id,
+        `${prefix}-login-${index}`,
+        `${prefix}-user-${index}`,
+        `${prefix}-${index}@example.test`,
+        `Fixture${index}`,
+        account.role,
+        account.status,
+        timestamp + index,
+      ],
+    );
+  }
+  for (let index = 0; index < studentIds.length; index += 1) {
+    await dbRun(
+      db,
+      `INSERT INTO students
+        (id, studentId, userId, firstName, lastName, email, password,
+         educationLevel, status, submittedAt)
+       VALUES (?, ?, ?, ?, 'Report Test', ?, 'fixture-password-hash',
+               'College', 'approved', ?)`,
+      [
+        studentIds[index],
+        studentNumbers[index],
+        userIds[index],
+        `FixtureStudent${index + 1}`,
+        `${prefix}-student-${index + 1}@example.test`,
+        timestamp + index,
+      ],
+    );
+  }
+
+  const enrollmentFixtures = [
+    { student: 0, semester: semesterOneId, year: yearId, program: programAId, status: "enrolled" },
+    { student: 0, semester: semesterOneId, year: yearId, program: programAId, status: "enrolled" },
+    { student: 1, semester: semesterOneId, year: yearId, program: programAId, status: "enrolled" },
+    { student: 2, semester: semesterOneId, year: yearId, program: programBId, status: "enrolled" },
+    { student: 0, semester: semesterTwoId, year: yearId, program: programBId, status: "enrolled" },
+    {
+      student: 5,
+      semester: historicalSemesterId,
+      year: historicalYearId,
+      program: programAId,
+      status: "enrolled",
+    },
+    { student: 3, semester: semesterOneId, year: yearId, program: programAId, status: "dropped" },
+    {
+      student: 4,
+      semester: semesterOneId,
+      year: yearId,
+      program: programAId,
+      status: "completed",
+    },
+  ];
+  for (const [index, enrollment] of enrollmentFixtures.entries()) {
+    const sectionId = `${prefix}-section-${index}`;
+    const offeringId = `${prefix}-offering-${index}`;
+    await dbRun(
+      db,
+      `INSERT INTO sections
+        (id, code, name, programId, yearLevel, semesterId, academicYearId, status, createdAt)
+       VALUES (?, ?, ?, ?, '1st Year', ?, ?, 'active', ?)`,
+      [
+        sectionId,
+        `${prefix}-SECTION-${index}`,
+        `${prefix} Section ${index}`,
+        enrollment.program,
+        enrollment.semester,
+        enrollment.year,
+        timestamp + index,
+      ],
+    );
+    await dbRun(
+      db,
+      `INSERT INTO subjectOfferings
+        (id, subjectId, academicYearId, semesterId, sectionId, status, createdAt)
+       VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+      [offeringId, subject.id, enrollment.year, enrollment.semester, sectionId, timestamp + index],
+    );
+    await dbRun(
+      db,
+      `INSERT INTO enrollments (id, studentId, subjectOfferingId, status, enrolledAt)
+       VALUES (?, ?, ?, ?, ?)`,
+      [
+        `${prefix}-enrollment-${index}`,
+        studentIds[enrollment.student],
+        offeringId,
+        enrollment.status,
+        timestamp + index,
+      ],
+    );
+  }
+
+  await dbRun(db, "UPDATE settings SET value = ? WHERE key = 'academicYear'", [`${prefix}-AY`]);
+  await dbRun(db, "UPDATE settings SET value = ? WHERE key = 'semester'", [
+    "Report First Semester",
+  ]);
+  fixture = {
+    yearId,
+    historicalYearId,
+    semesterOneId,
+    semesterTwoId,
+    historicalSemesterId,
+    programAId,
+    programBId,
+    studentUserId: userIds[0],
+    currentYearCode: `${prefix}-AY`,
+  };
+  adminToken = jwt.sign({ id: adminId, role: "admin" }, jwtSecret, { expiresIn: "1h" });
+  registrarToken = jwt.sign({ id: registrarId, role: "registrar" }, jwtSecret, { expiresIn: "1h" });
+  studentToken = jwt.sign({ id: userIds[0], role: "student" }, jwtSecret, { expiresIn: "1h" });
+}
+
+before(async () => {
+  tempDir = await mkdtemp(path.join(os.tmpdir(), "piat-enrollment-report-"));
+  databasePath = path.join(tempDir, "piat-report-test.db");
+  await copyFile(sourceDatabase, databasePath);
+  const db = openTestDatabase();
+  try {
+    await insertAcademicFixtures(db);
+  } finally {
+    await closeDatabase(db);
+  }
+
+  const port = await findFreePort();
+  baseUrl = `http://127.0.0.1:${port}`;
+  serverProcess = spawn(process.execPath, ["index.js"], {
+    cwd: backendDir,
+    env: {
+      ...process.env,
+      JWT_SECRET: jwtSecret,
+      PIAT_DB_PATH: databasePath,
+      PORT: String(port),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  serverProcess.stdout.setEncoding("utf8").on("data", (chunk) => {
+    backendOutput += chunk;
+  });
+  serverProcess.stderr.setEncoding("utf8").on("data", (chunk) => {
+    backendOutput += chunk;
+  });
+  await waitForBackend();
+});
+
+after(async () => {
+  if (serverProcess && serverProcess.exitCode === null) {
+    serverProcess.kill();
+    await Promise.race([
+      new Promise((resolve) => serverProcess.once("exit", resolve)),
+      new Promise((resolve) => setTimeout(resolve, 5000)),
+    ]);
+  }
+  if (tempDir) await rm(tempDir, { recursive: true, force: true });
+});
+
+test("default report counts distinct students and separate subject records in the current term", async () => {
+  const response = await enrollmentReport();
+  assert.equal(response.status, 200, JSON.stringify(response.data));
+  assert.equal(response.data.totalEnrolled, 3);
+  assert.equal(response.data.subjectEnrollments, 4);
+  assert.equal(response.data.filters.academicYearId, fixture.yearId);
+  assert.equal(response.data.filters.semesterId, fixture.semesterOneId);
+});
+
+test("academic-year and semester filters include only their matching offerings", async () => {
+  const byYear = await enrollmentReport({
+    academicYearId: fixture.yearId,
+    status: "enrolled",
+  });
+  assert.equal(byYear.status, 200);
+  assert.equal(byYear.data.totalEnrolled, 3);
+  assert.equal(byYear.data.subjectEnrollments, 5);
+
+  const bySemester = await enrollmentReport({
+    semesterId: fixture.semesterOneId,
+    status: "enrolled",
+  });
+  assert.equal(bySemester.status, 200);
+  assert.equal(bySemester.data.totalEnrolled, 3);
+  assert.equal(bySemester.data.subjectEnrollments, 4);
+
+  const mismatchedTerm = await enrollmentReport({
+    academicYearId: fixture.yearId,
+    semesterId: fixture.historicalSemesterId,
+  });
+  assert.equal(mismatchedTerm.status, 400);
+});
+
+test("program and combined filters use the same filtered enrollment set", async () => {
+  const byProgram = await enrollmentReport({ programId: fixture.programAId });
+  assert.equal(byProgram.status, 200);
+  assert.equal(byProgram.data.totalEnrolled, 2);
+  assert.equal(byProgram.data.subjectEnrollments, 3);
+  assert.deepEqual(byProgram.data.byProgram, { [byProgram.data.filters.program]: 2 });
+
+  const combined = await enrollmentReport({
+    academicYearId: fixture.yearId,
+    semesterId: fixture.semesterOneId,
+    programId: fixture.programAId,
+    status: "enrolled",
+  });
+  assert.equal(combined.status, 200);
+  assert.equal(combined.data.totalEnrolled, 2);
+  assert.equal(combined.data.subjectEnrollments, 3);
+});
+
+test("status filters include only the selected valid status or all valid statuses", async () => {
+  const dropped = await enrollmentReport({ status: "dropped" });
+  assert.equal(dropped.status, 200);
+  assert.equal(dropped.data.totalEnrolled, 1);
+  assert.equal(dropped.data.subjectEnrollments, 1);
+
+  const completed = await enrollmentReport({ status: "completed" });
+  assert.equal(completed.status, 200);
+  assert.equal(completed.data.totalEnrolled, 1);
+  assert.equal(completed.data.subjectEnrollments, 1);
+
+  const allStatuses = await enrollmentReport({ status: "all" });
+  assert.equal(allStatuses.status, 200);
+  assert.equal(allStatuses.data.totalEnrolled, 5);
+  assert.equal(allStatuses.data.subjectEnrollments, 6);
+
+  const invalid = await enrollmentReport({ status: "cancelled" });
+  assert.equal(invalid.status, 400);
+});
+
+test("current-term default excludes historical enrolled records and empty filters return zero", async () => {
+  const currentTerm = await enrollmentReport();
+  assert.equal(currentTerm.data.totalEnrolled, 3);
+  assert.equal(currentTerm.data.subjectEnrollments, 4);
+
+  const historical = await enrollmentReport({
+    academicYearId: fixture.historicalYearId,
+    semesterId: fixture.historicalSemesterId,
+  });
+  assert.equal(historical.status, 200);
+  assert.equal(historical.data.totalEnrolled, 1);
+  assert.equal(historical.data.subjectEnrollments, 1);
+
+  const empty = await enrollmentReport({
+    academicYearId: fixture.yearId,
+    semesterId: fixture.semesterTwoId,
+    programId: fixture.programAId,
+  });
+  assert.equal(empty.status, 200);
+  assert.equal(empty.data.totalEnrolled, 0);
+  assert.equal(empty.data.subjectEnrollments, 0);
+  assert.deepEqual(empty.data.byProgram, {});
+  assert.deepEqual(empty.data.byYear, {});
+  assert.deepEqual(empty.data.bySemester, {});
+});
+
+test("report authorization remains limited to administrators and registrars", async () => {
+  assert.equal((await request("/api/reports/enrollment")).status, 401);
+  assert.equal((await enrollmentReport({}, studentToken)).status, 403);
+  assert.equal((await enrollmentReport({}, registrarToken)).status, 200);
+
+  for (const route of ["/api/reports/students", "/api/reports/curriculum"]) {
+    const response = await request(route, registrarToken);
+    assert.equal(response.status, 200, `${route}: ${JSON.stringify(response.data)}`);
+    assert.ok(Array.isArray(response.data));
+  }
+});
+
+test("academic metadata and dashboard counts remain consistent with distinct current-term students", async () => {
+  const metadata = await request("/api/meta/academic-structure", adminToken);
+  assert.equal(metadata.status, 200);
+  assert.equal(metadata.data.currentContext.academicYearId, fixture.yearId);
+  assert.equal(metadata.data.currentContext.semesterId, fixture.semesterOneId);
+
+  const analytics = await request("/api/dashboard/analytics", adminToken);
+  assert.equal(analytics.status, 200);
+  assert.equal(analytics.data.studentEnrollmentSummary.enrolled, 3);
+
+  const db = openTestDatabase();
+  let expectedEligibleStudents;
+  try {
+    const result = await dbGet(
+      db,
+      `SELECT COUNT(DISTINCT s.id) AS count
+       FROM students s JOIN users u ON u.id = s.userId
+       WHERE s.status IN ('approved', 'active')
+         AND u.role = 'student' AND u.status = 'active'`,
+    );
+    expectedEligibleStudents = result.count;
+  } finally {
+    await closeDatabase(db);
+  }
+  const adminDashboard = await request("/api/dashboard/admin", adminToken);
+  assert.equal(adminDashboard.status, 200);
+  assert.equal(adminDashboard.data.totalStudents, expectedEligibleStudents);
+  const registrarDashboard = await request("/api/dashboard/registrar", registrarToken);
+  assert.equal(registrarDashboard.status, 200);
+  assert.equal(registrarDashboard.data.activeStudents, expectedEligibleStudents);
+});

@@ -3,7 +3,7 @@ import { FlatList, StyleSheet, View } from "react-native";
 import { ActivityIndicator, Card, Text, TextInput } from "react-native-paper";
 import { useFocusEffect } from "expo-router";
 import { getAuthData } from "../src/lib/storage";
-import { getAttendanceHistory } from "../src/lib/db";
+import { getAttendanceHistory, type AttendanceRecord } from "../src/lib/db";
 import { colors, MobileShell, SectionLabel } from "../src/components/MobileShell";
 
 type AttendanceGroup = {
@@ -21,7 +21,7 @@ type AttendanceGroup = {
 };
 
 export default function HistoryScreen() {
-  const [records, setRecords] = useState<any[]>([]);
+  const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);

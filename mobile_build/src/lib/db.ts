@@ -3,11 +3,14 @@ import { Platform } from "react-native";
 
 const DB_NAME = "piat_mobile.db";
 const isWeb = Platform.OS === "web";
-const db: any = isWeb ? null : SQLite.openDatabaseSync(DB_NAME);
-const webOfferings = new Map<string, Record<string, any>>();
-const webStudents = new Map<string, any>();
+const db: SQLite.SQLiteDatabase = isWeb
+  ? (null as unknown as SQLite.SQLiteDatabase)
+  : SQLite.openDatabaseSync(DB_NAME);
+const webOfferings = new Map<string, OfferingRecord>();
+const webStudents = new Map<string, CachedStudent>();
 const webOfferingStudents = new Map<string, Set<string>>();
 const webAttendance = new Map<string, AttendanceRecord>();
+const webServerAttendance = new Map<string, ServerAttendanceSnapshot>();
 const validAttendanceStatuses = new Set(["present", "late", "absent", "excused"]);
 let initialization: Promise<void> | null = null;
 
@@ -86,8 +89,20 @@ async function initializeDb() {
       lastSyncAt INTEGER,
       lastError TEXT,
       retryable INTEGER NOT NULL DEFAULT 1,
+      serverUpdatedAt INTEGER,
       updatedAt INTEGER NOT NULL,
       UNIQUE(studentId, offeringId, date)
+    );
+
+    CREATE TABLE IF NOT EXISTS server_attendance (
+      studentId TEXT NOT NULL,
+      offeringId TEXT NOT NULL,
+      date TEXT NOT NULL,
+      serverId TEXT NOT NULL,
+      status TEXT NOT NULL,
+      time TEXT,
+      updatedAt INTEGER NOT NULL,
+      PRIMARY KEY (studentId, offeringId, date)
     );
   `);
 
@@ -101,6 +116,7 @@ async function initializeDb() {
     ["lastSyncAt", "INTEGER"],
     ["lastError", "TEXT"],
     ["retryable", "INTEGER NOT NULL DEFAULT 1"],
+    ["serverUpdatedAt", "INTEGER"],
   ];
   for (const [name, definition] of attendanceMigrations) {
     if (!attendanceColumnNames.has(name)) {
@@ -127,6 +143,34 @@ export function initDb(): Promise<void> {
 // ---------------------------------------------------------------------
 export type AttendanceSyncStatus = "pending" | "syncing" | "synced" | "failed";
 
+export interface OfferingRecord {
+  id: string;
+  subjectId?: string;
+  subjectCode?: string;
+  subjectTitle?: string;
+  units?: number;
+  schedule?: string;
+  room?: string;
+  facultyId?: string;
+  academicYearCode?: string;
+  semesterName?: string;
+  yearLevel?: string;
+  programName?: string;
+  sectionName?: string;
+  enrolledStudentCount?: number;
+}
+
+export interface CachedStudent {
+  id: string;
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  program: string | null;
+  yearLevel: string | null;
+  semester: string | null;
+  academicYear: string | null;
+}
+
 export interface AttendanceRecord {
   id: string;
   studentId: string;
@@ -148,12 +192,41 @@ export interface AttendanceRecord {
   lastSyncAt?: number | null;
   lastError?: string | null;
   retryable?: boolean | number;
+  serverUpdatedAt?: number | null;
   updatedAt: number;
 }
 
 export interface AttendanceSaveResult extends AttendanceRecord {
   isUpdated: boolean;
   previousStatus: string | null;
+}
+
+export interface ServerAttendanceSnapshot {
+  studentId: string;
+  offeringId: string;
+  date: string;
+  serverId: string;
+  status: string;
+  time: string | null;
+  updatedAt: number;
+}
+
+export interface CentralAttendanceRecord {
+  id: string;
+  studentId: string;
+  studentIdHuman?: string;
+  subjectOfferingId: string;
+  date: string;
+  status: string;
+  time?: string | null;
+  updatedAt?: number;
+}
+
+export interface RosterStudent extends CachedStudent {
+  attendanceStatus?: string;
+  attendanceSyncStatus?: AttendanceSyncStatus;
+  attendanceId?: string;
+  serverUpdatedAt?: number;
 }
 
 export interface AttendanceSyncSummary {
@@ -187,7 +260,7 @@ export async function upsertFaculty(faculty: Record<string, string | null>) {
   );
 }
 
-export async function upsertOfferings(offerings: Array<Record<string, any>>) {
+export async function upsertOfferings(offerings: OfferingRecord[]) {
   if (isWeb) {
     offerings.forEach((offering) => webOfferings.set(offering.id, { ...offering }));
     return;
@@ -199,18 +272,18 @@ export async function upsertOfferings(offerings: Array<Record<string, any>>) {
         `INSERT OR REPLACE INTO offerings (id, subjectId, subjectCode, subjectTitle, units, schedule, room, facultyId, academicYearCode, semesterName, yearLevel, programName, sectionName, enrolledStudentCount) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           offering.id,
-          offering.subjectId,
-          offering.subjectCode,
-          offering.subjectTitle,
-          offering.units,
-          offering.schedule,
-          offering.room,
-          offering.facultyId,
-          offering.academicYearCode,
-          offering.semesterName,
-          offering.yearLevel,
-          offering.programName,
-          offering.sectionName,
+          offering.subjectId ?? null,
+          offering.subjectCode ?? null,
+          offering.subjectTitle ?? null,
+          offering.units ?? null,
+          offering.schedule ?? null,
+          offering.room ?? null,
+          offering.facultyId ?? null,
+          offering.academicYearCode ?? null,
+          offering.semesterName ?? null,
+          offering.yearLevel ?? null,
+          offering.programName ?? null,
+          offering.sectionName ?? null,
           offering.enrolledStudentCount ?? 0,
         ],
       ),
@@ -218,7 +291,7 @@ export async function upsertOfferings(offerings: Array<Record<string, any>>) {
   );
 }
 
-export async function upsertStudents(students: Array<Record<string, string | null>>) {
+export async function upsertStudents(students: CachedStudent[]) {
   if (isWeb) {
     students.forEach((student) => {
       const key = student.studentId ?? student.id;
@@ -263,7 +336,87 @@ export async function upsertOfferingStudents(offeringId: string, studentIds: str
   );
 }
 
-export async function getOfferingById(offeringId: string): Promise<any | null> {
+export async function replaceFacultyAssignmentCache(
+  facultyId: string,
+  offerings: OfferingRecord[],
+): Promise<void> {
+  if (isWeb) {
+    for (const [offeringId, offering] of webOfferings) {
+      if (offering.facultyId === facultyId && !offerings.some((item) => item.id === offeringId)) {
+        webOfferings.delete(offeringId);
+        webOfferingStudents.delete(offeringId);
+      }
+    }
+    offerings.forEach((offering) => webOfferings.set(offering.id, { ...offering, facultyId }));
+    return;
+  }
+  await initDb();
+  const assignedIds = offerings.map((offering) => String(offering.id));
+  await db.withTransactionAsync(async () => {
+    const cached = await db.getAllAsync(
+      `SELECT id FROM offerings WHERE facultyId = ?`,
+      [facultyId],
+    ) as Array<{ id: string }>;
+    for (const row of cached) {
+      if (!assignedIds.includes(row.id)) {
+        await db.runAsync(`DELETE FROM offering_students WHERE offeringId = ?`, [row.id]);
+        await db.runAsync(`DELETE FROM offerings WHERE id = ?`, [row.id]);
+      }
+    }
+  });
+  await upsertOfferings(offerings.map((offering) => ({ ...offering, facultyId })));
+}
+
+export async function replaceOfferingRosterCache(
+  offeringId: string,
+  studentIds: string[],
+): Promise<void> {
+  await upsertOfferingStudents(offeringId, studentIds);
+}
+
+export async function upsertServerAttendance(
+  records: CentralAttendanceRecord[],
+): Promise<void> {
+  if (isWeb) {
+    for (const record of records) {
+      const studentId = String(record.studentIdHuman ?? record.studentId);
+      const offeringId = String(record.subjectOfferingId);
+      const date = String(record.date);
+      webServerAttendance.set(`${studentId}:${offeringId}:${date}`, {
+        studentId,
+        offeringId,
+        date,
+        serverId: record.id,
+        status: record.status,
+        time: record.time ?? null,
+        updatedAt: Number(record.updatedAt),
+      });
+    }
+    return;
+  }
+  await initDb();
+  await db.withTransactionAsync(async () => {
+    for (const record of records) {
+      await db.runAsync(
+        `INSERT INTO server_attendance (studentId, offeringId, date, serverId, status, time, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(studentId, offeringId, date) DO UPDATE SET
+           serverId=excluded.serverId, status=excluded.status, time=excluded.time, updatedAt=excluded.updatedAt`,
+        [
+          String(record.studentId),
+          String(record.subjectOfferingId),
+          String(record.date),
+          record.id,
+          record.status,
+          record.time ?? null,
+          Number(record.updatedAt),
+        ],
+      );
+    }
+  });
+}
+
+export async function getOfferingById(offeringId: string): Promise<OfferingRecord | null> {
   if (isWeb) return webOfferings.get(offeringId) ?? null;
   await initDb();
   return (await db.getFirstAsync(`SELECT * FROM offerings WHERE id = ?`, [offeringId])) ?? null;
@@ -273,16 +426,32 @@ export async function getAttendanceRecord(
   studentId: string,
   offeringId: string,
   date: string,
-): Promise<any | null> {
+): Promise<AttendanceRecord | null> {
   if (isWeb) {
     return [...webAttendance.values()].find(
       (record) => record.studentId === studentId && record.offeringId === offeringId && record.date === date,
     ) ?? null;
   }
   await initDb();
+  const local = await db.getFirstAsync(
+      `SELECT * FROM attendance WHERE studentId = ? AND offeringId = ? AND date = ?`,
+      [studentId, offeringId, date],
+    ) as AttendanceRecord | null;
+  return local;
+}
+
+export async function getServerAttendanceSnapshot(
+  studentId: string,
+  offeringId: string,
+  date: string,
+): Promise<ServerAttendanceSnapshot | null> {
+  if (isWeb) {
+    return webServerAttendance.get(`${studentId}:${offeringId}:${date}`) ?? null;
+  }
+  await initDb();
   return (
     (await db.getFirstAsync(
-      `SELECT * FROM attendance WHERE studentId = ? AND offeringId = ? AND date = ?`,
+      `SELECT * FROM server_attendance WHERE studentId = ? AND offeringId = ? AND date = ?`,
       [studentId, offeringId, date],
     )) ?? null
   );
@@ -310,6 +479,7 @@ export async function saveAttendanceRecord(
   }
   if (isWeb) {
     const existing = await getAttendanceRecord(record.studentId, record.offeringId, record.date);
+    const serverSnapshot = await getServerAttendanceSnapshot(record.studentId, record.offeringId, record.date);
     const id = existing?.id ?? record.id;
     const syncStatus =
       existing && existing.status === record.status && existing.syncStatus === "synced"
@@ -319,6 +489,7 @@ export async function saveAttendanceRecord(
       ...record,
       id,
       serverId: existing?.serverId ?? record.serverId ?? null,
+      serverUpdatedAt: existing?.serverUpdatedAt ?? record.serverUpdatedAt ?? serverSnapshot?.updatedAt ?? null,
       lastSyncAt: existing?.lastSyncAt ?? record.lastSyncAt ?? null,
       retryCount: syncStatus === "synced" ? existing?.retryCount ?? 0 : 0,
       syncStatus,
@@ -332,6 +503,7 @@ export async function saveAttendanceRecord(
   }
   await initDb();
   const existing = await getAttendanceRecord(record.studentId, record.offeringId, record.date);
+  const serverSnapshot = await getServerAttendanceSnapshot(record.studentId, record.offeringId, record.date);
   const id = existing ? existing.id : record.id;
   const previousStatus = existing?.status ?? null;
   const syncStatus =
@@ -340,7 +512,7 @@ export async function saveAttendanceRecord(
       : "pending";
 
   await db.runAsync(
-    `INSERT OR REPLACE INTO attendance (id, studentId, studentName, offeringId, subjectCode, subjectName, facultyId, date, time, academicYear, semester, status, syncStatus, serverId, retryCount, nextRetryAt, lastAttemptAt, lastSyncAt, lastError, retryable, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO attendance (id, studentId, studentName, offeringId, subjectCode, subjectName, facultyId, date, time, academicYear, semester, status, syncStatus, serverId, retryCount, nextRetryAt, lastAttemptAt, lastSyncAt, lastError, retryable, serverUpdatedAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       record.studentId,
@@ -362,6 +534,7 @@ export async function saveAttendanceRecord(
       syncStatus === "synced" ? existing?.lastSyncAt ?? null : null,
       null,
       1,
+      existing?.serverUpdatedAt ?? record.serverUpdatedAt ?? serverSnapshot?.updatedAt ?? null,
       record.updatedAt,
     ],
   );
@@ -376,12 +549,12 @@ export async function saveAttendanceRecord(
   };
 }
 
-export async function getOfferingRoster(offeringId: string, date: string): Promise<any[]> {
+export async function getOfferingRoster(offeringId: string, date: string): Promise<RosterStudent[]> {
   if (isWeb) {
     return [...(webOfferingStudents.get(offeringId) ?? [])]
       .map((studentId) => webStudents.get(studentId))
-      .filter(Boolean)
-      .map((student: any) => {
+      .filter((student): student is CachedStudent => Boolean(student))
+      .map((student) => {
         const attendance = [...webAttendance.values()].find(
           (record) => record.studentId === student!.studentId && record.offeringId === offeringId && record.date === date,
         );
@@ -396,17 +569,20 @@ export async function getOfferingRoster(offeringId: string, date: string): Promi
   }
   await initDb();
   return await db.getAllAsync(
-    `SELECT st.*, a.status AS attendanceStatus, a.syncStatus AS attendanceSyncStatus, a.id AS attendanceId
+    `SELECT st.*, COALESCE(a.status, sa.status) AS attendanceStatus,
+            a.syncStatus AS attendanceSyncStatus, COALESCE(a.id, sa.serverId) AS attendanceId,
+            sa.updatedAt AS serverUpdatedAt
      FROM offering_students os
      JOIN students st ON st.studentId = os.studentId
      LEFT JOIN attendance a ON a.studentId = st.studentId AND a.offeringId = os.offeringId AND a.date = ?
+     LEFT JOIN server_attendance sa ON sa.studentId = st.id AND sa.offeringId = os.offeringId AND sa.date = ?
      WHERE os.offeringId = ?
      ORDER BY st.lastName, st.firstName`,
-    [date, offeringId],
+    [date, date, offeringId],
   );
 }
 
-export async function getTodayOfferings(facultyId: string): Promise<any[]> {
+export async function getTodayOfferings(facultyId: string): Promise<OfferingRecord[]> {
   if (isWeb) return [...webOfferings.values()].filter((offering) => offering.facultyId === facultyId);
   await initDb();
   return await db.getAllAsync(`SELECT * FROM offerings WHERE facultyId = ? ORDER BY subjectCode`, [
@@ -414,7 +590,7 @@ export async function getTodayOfferings(facultyId: string): Promise<any[]> {
   ]);
 }
 
-export async function getFacultyOfferings(facultyId: string): Promise<any[]> {
+export async function getFacultyOfferings(facultyId: string): Promise<OfferingRecord[]> {
   if (isWeb) return [...webOfferings.values()].filter((offering) => offering.facultyId === facultyId);
   await initDb();
   return await db.getAllAsync(`SELECT * FROM offerings WHERE facultyId = ? ORDER BY subjectCode`, [
@@ -422,7 +598,7 @@ export async function getFacultyOfferings(facultyId: string): Promise<any[]> {
   ]);
 }
 
-export async function getAttendanceHistory(facultyId: string): Promise<any[]> {
+export async function getAttendanceHistory(facultyId: string): Promise<AttendanceRecord[]> {
   if (isWeb) {
     return [...webAttendance.values()]
       .filter((record) => record.facultyId === facultyId)
@@ -454,7 +630,7 @@ export async function getTotalStudentsForFaculty(facultyId: string): Promise<num
   return row?.count ?? 0;
 }
 
-export async function getPendingAttendance(): Promise<any[]> {
+export async function getPendingAttendance(): Promise<AttendanceRecord[]> {
   if (isWeb) {
     const now = Date.now();
     return [...webAttendance.values()].filter(

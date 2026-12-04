@@ -1,5 +1,11 @@
 import crypto from "crypto";
-import { get as dbGet, all as dbAll, run as dbRun, withTransaction } from "./db.js";
+import {
+  get as dbGet,
+  all as dbAll,
+  run as dbRun,
+  withTransaction,
+  isConstraintViolation,
+} from "./db.js";
 import { FACULTY_EVALUATION_QUESTIONNAIRE } from "./faculty-evaluation-questionnaire.js";
 
 const MIN_REPORTING_RESPONSES = 5;
@@ -33,9 +39,11 @@ function isIsoDate(value) {
 
 function isOpen(period) {
   const today = new Date().toISOString().slice(0, 10);
-  return (period.status || period.periodStatus) === "active" &&
+  return (
+    (period.status || period.periodStatus) === "active" &&
     period.startDate <= today &&
-    period.endDate >= today;
+    period.endDate >= today
+  );
 }
 
 function interpretation(value) {
@@ -53,7 +61,7 @@ function asyncRoute(handler) {
         res.status(error.status).json({ error: error.message });
         return;
       }
-      if (String(error?.code || "").startsWith("SQLITE_CONSTRAINT")) {
+      if (isConstraintViolation(error)) {
         res.status(409).json({ error: "This evaluation has already been submitted." });
         return;
       }
@@ -69,20 +77,26 @@ async function ensureConfigurationEditable(db) {
     "SELECT id FROM faculty_evaluations WHERE status = 'active' LIMIT 1",
   );
   if (activePeriod) {
-    throw new EvaluationError(409, "Close active evaluation periods before changing their questionnaire.");
+    throw new EvaluationError(
+      409,
+      "Close active evaluation periods before changing their questionnaire.",
+    );
   }
 }
 
 function validateRatingScale(value) {
-  return Array.isArray(value) &&
+  return (
+    Array.isArray(value) &&
     value.length === 5 &&
-    value.every((item, index) =>
-      item &&
-      item.value === index + 1 &&
-      typeof item.label === "string" &&
-      item.label.trim().length > 0 &&
-      item.label.trim().length <= 60,
-    );
+    value.every(
+      (item, index) =>
+        item &&
+        item.value === index + 1 &&
+        typeof item.label === "string" &&
+        item.label.trim().length > 0 &&
+        item.label.trim().length <= 60,
+    )
+  );
 }
 
 async function saveDraftQuestionnaire(db, evaluationId, categories, ratingScale) {
@@ -92,8 +106,16 @@ async function saveDraftQuestionnaire(db, evaluationId, categories, ratingScale)
   const normalized = [];
   for (const [categoryIndex, category] of categories.entries()) {
     const name = typeof category?.name === "string" ? category.name.trim() : "";
-    if (!name || name.length > 120 || !Array.isArray(category.questions) || category.questions.length > 100) {
-      throw new EvaluationError(400, "Each questionnaire category needs a valid name and question list.");
+    if (
+      !name ||
+      name.length > 120 ||
+      !Array.isArray(category.questions) ||
+      category.questions.length > 100
+    ) {
+      throw new EvaluationError(
+        400,
+        "Each questionnaire category needs a valid name and question list.",
+      );
     }
     const description =
       typeof category.description === "string" ? category.description.trim().slice(0, 500) : "";
@@ -117,10 +139,16 @@ async function saveDraftQuestionnaire(db, evaluationId, categories, ratingScale)
   }
 
   await withTransaction(db, async () => {
-    await dbRun(db, "DELETE FROM evaluation_period_questions WHERE evaluationId = ?", [evaluationId]);
-    await dbRun(db, "DELETE FROM evaluation_period_categories WHERE evaluationId = ?", [evaluationId]);
+    await dbRun(db, "DELETE FROM evaluation_period_questions WHERE evaluationId = ?", [
+      evaluationId,
+    ]);
+    await dbRun(db, "DELETE FROM evaluation_period_categories WHERE evaluationId = ?", [
+      evaluationId,
+    ]);
     for (const category of normalized) {
-      let criteria = await dbGet(db, "SELECT id FROM evaluation_criteria WHERE name = ?", [category.name]);
+      let criteria = await dbGet(db, "SELECT id FROM evaluation_criteria WHERE name = ?", [
+        category.name,
+      ]);
       if (!criteria) {
         criteria = { id: crypto.randomUUID() };
         await dbRun(
@@ -156,7 +184,13 @@ async function saveDraftQuestionnaire(db, evaluationId, categories, ratingScale)
             `INSERT INTO evaluation_questions
              (id, criteriaId, questionText, isRequired, displayOrder, isActive)
              VALUES (?, ?, ?, ?, ?, 1)`,
-            [savedQuestion.id, criteria.id, question.questionText, question.isRequired, question.displayOrder],
+            [
+              savedQuestion.id,
+              criteria.id,
+              question.questionText,
+              question.isRequired,
+              question.displayOrder,
+            ],
           );
         }
         await dbRun(
@@ -183,10 +217,7 @@ async function saveDraftQuestionnaire(db, evaluationId, categories, ratingScale)
       `UPDATE faculty_evaluations
        SET ratingScale = ?, questionnaireDraftSaved = 1
        WHERE id = ?`,
-      [
-         JSON.stringify(ratingScale),
-         evaluationId,
-      ],
+      [JSON.stringify(ratingScale), evaluationId],
     );
   });
 }
@@ -203,13 +234,14 @@ async function publishQuestionnaire(db, period) {
   if (!questions.length && !period.questionnaireDraftSaved) {
     await dbRun(
       db,
-      `INSERT OR IGNORE INTO evaluation_period_questions
+      `INSERT INTO evaluation_period_questions
        (evaluationId, questionId, criteriaId, categoryName, categoryOrder, questionText,
         questionOrder, isRequired, questionType)
        SELECT ?, q.id, c.id, c.name, c.displayOrder, q.questionText, q.displayOrder, 1, 'rating'
        FROM evaluation_questions q
        JOIN evaluation_criteria c ON c.id = q.criteriaId
-       WHERE ${canonicalQuestionCondition}`,
+       WHERE ${canonicalQuestionCondition}
+       ON CONFLICT DO NOTHING`,
       [period.id, ...canonicalQuestionParams],
     );
     questions = await dbAll(
@@ -346,11 +378,10 @@ function reportFilters(query, alias = "ev") {
 }
 
 async function findStudent(db, identity) {
-  return dbGet(
-    db,
-    "SELECT id FROM students WHERE userId = ? OR studentId = ? LIMIT 1",
-    [identity.userId, identity.studentId],
-  );
+  return dbGet(db, "SELECT id FROM students WHERE userId = ? OR studentId = ? LIMIT 1", [
+    identity.userId,
+    identity.studentId,
+  ]);
 }
 
 async function loadEvaluationReport(db, query) {
@@ -496,9 +527,7 @@ async function loadEvaluationReport(db, query) {
       evaluationId: row.evaluationId,
       eligibleCount: suppressed ? null : eligibleCount,
       completedCount: suppressed ? null : completedCount,
-      percentage: suppressed
-        ? null
-        : Number(((completedCount / eligibleCount) * 100).toFixed(1)),
+      percentage: suppressed ? null : Number(((completedCount / eligibleCount) * 100).toFixed(1)),
       suppressed,
     };
   });
@@ -507,24 +536,20 @@ async function loadEvaluationReport(db, query) {
 }
 
 export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
-  app.get(
-    "/api/evaluations/questionnaire/default",
-    requireRole("admin"),
-    (_req, res) => {
-      res.json({
-        categories: FACULTY_EVALUATION_QUESTIONNAIRE.map((category) => ({
-          name: category.name,
-          description: category.description,
-          questions: category.questions.map((questionText) => ({
-            questionText,
-            isRequired: true,
-            questionType: "rating",
-          })),
+  app.get("/api/evaluations/questionnaire/default", requireRole("admin"), (_req, res) => {
+    res.json({
+      categories: FACULTY_EVALUATION_QUESTIONNAIRE.map((category) => ({
+        name: category.name,
+        description: category.description,
+        questions: category.questions.map((questionText) => ({
+          questionText,
+          isRequired: true,
+          questionType: "rating",
         })),
-        ratingScale: DEFAULT_RATING_SCALE,
-      });
-    },
-  );
+      })),
+      ratingScale: DEFAULT_RATING_SCALE,
+    });
+  });
 
   app.get(
     "/api/evaluations/periods",
@@ -540,11 +565,7 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
          ${req.userContext.role === "student" ? "WHERE ev.status = 'active' AND ev.questionnaireVersion > 0" : ""}
          ORDER BY ay.code DESC, sem.sequence DESC, ev.createdAt DESC`,
       );
-      res.json(
-        req.userContext.role === "student"
-          ? periods.filter(isOpen)
-          : periods,
-      );
+      res.json(req.userContext.role === "student" ? periods.filter(isOpen) : periods);
     }),
   );
 
@@ -561,14 +582,19 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         !isIsoDate(endDate) ||
         startDate > endDate
       ) {
-        return res.status(400).json({ error: "Provide a title, matching academic year and semester, and valid dates." });
+        return res.status(400).json({
+          error: "Provide a title, matching academic year and semester, and valid dates.",
+        });
       }
       const semester = await dbGet(
         db,
         "SELECT id, name FROM semesters WHERE id = ? AND academicYearId = ?",
         [semesterId, academicYearId],
       );
-      if (!semester) return res.status(400).json({ error: "Semester does not belong to the selected academic year." });
+      if (!semester)
+        return res
+          .status(400)
+          .json({ error: "Semester does not belong to the selected academic year." });
 
       const existingPeriod = await dbGet(
         db,
@@ -576,9 +602,13 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         [academicYearId, semesterId],
       );
       if (existingPeriod) {
-        return res.status(409).json({ error: "An evaluation period already exists for this academic year and semester." });
+        return res.status(409).json({
+          error: "An evaluation period already exists for this academic year and semester.",
+        });
       }
-      const academicYear = await dbGet(db, "SELECT code FROM academicYears WHERE id = ?", [academicYearId]);
+      const academicYear = await dbGet(db, "SELECT code FROM academicYears WHERE id = ?", [
+        academicYearId,
+      ]);
       const titleText =
         typeof title === "string" && title.trim()
           ? title.trim()
@@ -613,8 +643,11 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
           ],
         );
       } catch (error) {
-        if (String(error?.code || "").startsWith("SQLITE_CONSTRAINT")) {
-          throw new EvaluationError(409, "An evaluation period already exists for this academic year and semester.");
+        if (isConstraintViolation(error)) {
+          throw new EvaluationError(
+            409,
+            "An evaluation period already exists for this academic year and semester.",
+          );
         }
         throw error;
       }
@@ -627,11 +660,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
     requireRole("admin"),
     asyncRoute(async (req, res) => {
       await withTransaction(db, async () => {
-        const period = await dbGet(
-          db,
-          "SELECT id, status FROM faculty_evaluations WHERE id = ?",
-          [req.params.id],
-        );
+        const period = await dbGet(db, "SELECT id, status FROM faculty_evaluations WHERE id = ?", [
+          req.params.id,
+        ]);
         if (!period) throw new EvaluationError(404, "Evaluation period not found.");
         if (period.status === "active") {
           throw new EvaluationError(409, "Close the active evaluation period before deleting it.");
@@ -661,7 +692,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
     "/api/evaluations/periods/:id",
     requireRole("admin"),
     asyncRoute(async (req, res) => {
-      const period = await dbGet(db, "SELECT * FROM faculty_evaluations WHERE id = ?", [req.params.id]);
+      const period = await dbGet(db, "SELECT * FROM faculty_evaluations WHERE id = ?", [
+        req.params.id,
+      ]);
       if (!period) return res.status(404).json({ error: "Evaluation period not found." });
       if (period.status === "closed") {
         return res.status(409).json({ error: "Closed evaluation periods cannot be changed." });
@@ -671,7 +704,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
           req.body?.status !== "closed" ||
           Object.keys(req.body || {}).some((key) => key !== "status")
         ) {
-          return res.status(409).json({ error: "Close an active evaluation period before editing its details." });
+          return res
+            .status(409)
+            .json({ error: "Close an active evaluation period before editing its details." });
         }
       }
       const title = req.body?.title === undefined ? period.title : String(req.body.title).trim();
@@ -694,7 +729,10 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         "SELECT id FROM semesters WHERE id = ? AND academicYearId = ?",
         [semesterId, academicYearId],
       );
-      if (!semester) return res.status(400).json({ error: "Semester does not belong to the selected academic year." });
+      if (!semester)
+        return res
+          .status(400)
+          .json({ error: "Semester does not belong to the selected academic year." });
       try {
         if (status === "active") {
           await withTransaction(db, async () => {
@@ -727,8 +765,11 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
           );
         }
       } catch (error) {
-        if (String(error?.code || "").startsWith("SQLITE_CONSTRAINT")) {
-          throw new EvaluationError(409, "An evaluation period already exists for this academic year and semester.");
+        if (isConstraintViolation(error)) {
+          throw new EvaluationError(
+            409,
+            "An evaluation period already exists for this academic year and semester.",
+          );
         }
         throw error;
       }
@@ -740,7 +781,10 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         startDate,
         endDate,
         status,
-        questionnaireVersion: status === "active" ? Number(period.questionnaireVersion || 0) + 1 : period.questionnaireVersion,
+        questionnaireVersion:
+          status === "active"
+            ? Number(period.questionnaireVersion || 0) + 1
+            : period.questionnaireVersion,
       });
     }),
   );
@@ -818,14 +862,11 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
       );
       if (!period) return res.status(404).json({ error: "Evaluation period not found." });
       if (period.status !== "draft" || Number(period.questionnaireVersion || 0) > 0) {
-        return res.status(409).json({ error: "Only an unpublished draft questionnaire can be edited." });
+        return res
+          .status(409)
+          .json({ error: "Only an unpublished draft questionnaire can be edited." });
       }
-      await saveDraftQuestionnaire(
-        db,
-        period.id,
-        req.body?.categories,
-        req.body?.ratingScale,
-      );
+      await saveDraftQuestionnaire(db, period.id, req.body?.categories, req.body?.ratingScale);
       const questions = await dbAll(
         db,
         `SELECT criteriaId, categoryName AS category, categoryOrder, questionId, questionText,
@@ -843,7 +884,10 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
     requireRole("admin"),
     asyncRoute(async (_req, res) => {
       res.json(
-        await dbAll(db, "SELECT id, name, description, displayOrder, isActive FROM evaluation_criteria ORDER BY displayOrder, name"),
+        await dbAll(
+          db,
+          "SELECT id, name, description, displayOrder, isActive FROM evaluation_criteria ORDER BY displayOrder, name",
+        ),
       );
     }),
   );
@@ -876,13 +920,19 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
     requireRole("admin"),
     asyncRoute(async (req, res) => {
       await ensureConfigurationEditable(db);
-      const category = await dbGet(db, "SELECT * FROM evaluation_criteria WHERE id = ?", [req.params.id]);
+      const category = await dbGet(db, "SELECT * FROM evaluation_criteria WHERE id = ?", [
+        req.params.id,
+      ]);
       if (!category) return res.status(404).json({ error: "Evaluation category not found." });
       const name = req.body?.name === undefined ? category.name : String(req.body.name).trim();
       const description =
-        req.body?.description === undefined ? category.description : String(req.body.description).trim() || null;
+        req.body?.description === undefined
+          ? category.description
+          : String(req.body.description).trim() || null;
       const displayOrder =
-        req.body?.displayOrder === undefined ? category.displayOrder : Number(req.body.displayOrder);
+        req.body?.displayOrder === undefined
+          ? category.displayOrder
+          : Number(req.body.displayOrder);
       const isActive =
         req.body?.isActive === undefined ? category.isActive : req.body.isActive ? 1 : 0;
       if (!name || !Number.isInteger(displayOrder)) {
@@ -929,7 +979,8 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         "SELECT id FROM evaluation_criteria WHERE id = ? AND isActive = 1",
         [criteriaId],
       );
-      if (!criteria) return res.status(400).json({ error: "Select an active evaluation category." });
+      if (!criteria)
+        return res.status(400).json({ error: "Select an active evaluation category." });
       const displayOrder = Number.isInteger(req.body?.displayOrder) ? req.body.displayOrder : 0;
       const question = {
         id: crypto.randomUUID(),
@@ -955,7 +1006,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
     requireRole("admin"),
     asyncRoute(async (req, res) => {
       await ensureConfigurationEditable(db);
-      const question = await dbGet(db, "SELECT * FROM evaluation_questions WHERE id = ?", [req.params.id]);
+      const question = await dbGet(db, "SELECT * FROM evaluation_questions WHERE id = ?", [
+        req.params.id,
+      ]);
       if (!question) return res.status(404).json({ error: "Evaluation question not found." });
       const criteriaId = req.body?.criteriaId ?? question.criteriaId;
       const questionText =
@@ -965,10 +1018,14 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
       const isRequired =
         req.body?.isRequired === undefined ? question.isRequired : req.body.isRequired ? 1 : 0;
       const displayOrder =
-        req.body?.displayOrder === undefined ? question.displayOrder : Number(req.body.displayOrder);
+        req.body?.displayOrder === undefined
+          ? question.displayOrder
+          : Number(req.body.displayOrder);
       const isActive =
         req.body?.isActive === undefined ? question.isActive : req.body.isActive ? 1 : 0;
-      const criteria = await dbGet(db, "SELECT id FROM evaluation_criteria WHERE id = ?", [criteriaId]);
+      const criteria = await dbGet(db, "SELECT id FROM evaluation_criteria WHERE id = ?", [
+        criteriaId,
+      ]);
       if (!criteria || !questionText || !Number.isInteger(displayOrder)) {
         return res.status(400).json({ error: "Evaluation question details are invalid." });
       }
@@ -987,7 +1044,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
     "/api/evaluations/periods/:id/questions",
     requireRole("admin", "student"),
     asyncRoute(async (req, res) => {
-      const period = await dbGet(db, "SELECT * FROM faculty_evaluations WHERE id = ?", [req.params.id]);
+      const period = await dbGet(db, "SELECT * FROM faculty_evaluations WHERE id = ?", [
+        req.params.id,
+      ]);
       if (!period) return res.status(404).json({ error: "Evaluation period not found." });
       if (req.userContext.role === "student") {
         if (!isOpen(period) || Number(period.questionnaireVersion || 0) < 1) {
@@ -995,9 +1054,11 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         }
         const student = await findStudent(db, req.userContext);
         const subjectOfferingId = String(req.query.subjectOfferingId || "").trim();
-        const eligible = student && await dbGet(
-          db,
-          `SELECT o.id
+        const eligible =
+          student &&
+          (await dbGet(
+            db,
+            `SELECT o.id
            FROM subjectOfferings o
            JOIN enrollments e ON e.subjectOfferingId = o.id AND e.studentId = ?
              AND e.status = 'enrolled'
@@ -1009,16 +1070,17 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
                  AND ep.subjectOfferingId = o.id
              )
            LIMIT 1`,
-          [
-            student?.id || "",
-            period.academicYearId,
-            period.semesterId,
-            subjectOfferingId,
-            subjectOfferingId,
-            period.id,
-          ],
-        );
-        if (!eligible) return res.status(403).json({ error: "You are not eligible to answer this evaluation." });
+            [
+              student?.id || "",
+              period.academicYearId,
+              period.semesterId,
+              subjectOfferingId,
+              subjectOfferingId,
+              period.id,
+            ],
+          ));
+        if (!eligible)
+          return res.status(403).json({ error: "You are not eligible to answer this evaluation." });
       }
       let rows;
       let ratingScale;
@@ -1041,28 +1103,29 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
           "SELECT COUNT(*) AS count FROM evaluation_period_questions WHERE evaluationId = ?",
           [req.params.id],
         );
-        rows = Number(questionCount?.count || 0) > 0
-          ? await dbAll(
-            db,
-            `SELECT pq.criteriaId, pq.categoryName AS category, pq.categoryOrder,
+        rows =
+          Number(questionCount?.count || 0) > 0
+            ? await dbAll(
+                db,
+                `SELECT pq.criteriaId, pq.categoryName AS category, pq.categoryOrder,
                     pq.questionId, pq.questionText, pq.isRequired, pq.questionType,
                     pq.questionOrder AS displayOrder
              FROM evaluation_period_questions pq
              WHERE pq.evaluationId = ?
              ORDER BY pq.categoryOrder, pq.questionOrder, pq.questionText`,
-            [req.params.id],
-          )
-          : await dbAll(
-            db,
-            `SELECT c.id AS criteriaId, c.name AS category, c.displayOrder AS categoryOrder,
+                [req.params.id],
+              )
+            : await dbAll(
+                db,
+                `SELECT c.id AS criteriaId, c.name AS category, c.displayOrder AS categoryOrder,
                     q.id AS questionId, q.questionText, 1 AS isRequired, 'rating' AS questionType,
                     q.displayOrder
              FROM evaluation_questions q
              JOIN evaluation_criteria c ON c.id = q.criteriaId
              WHERE ${canonicalQuestionCondition}
              ORDER BY c.displayOrder, q.displayOrder, q.questionText`,
-            canonicalQuestionParams,
-          );
+                canonicalQuestionParams,
+              );
         try {
           ratingScale = JSON.parse(period.ratingScale || JSON.stringify(DEFAULT_RATING_SCALE));
         } catch {
@@ -1118,12 +1181,14 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         [student.id, ...periods.map((period) => period.id)],
       );
       const openPeriodIds = new Set(periods.filter(isOpen).map((period) => period.id));
-      res.json(rows.filter((row) =>
-        openPeriodIds.has(row.evaluationId) || Boolean(row.completed),
-      ).map((row) => ({
-        ...row,
-        canSubmit: openPeriodIds.has(row.evaluationId) && !row.completed,
-      })));
+      res.json(
+        rows
+          .filter((row) => openPeriodIds.has(row.evaluationId) || Boolean(row.completed))
+          .map((row) => ({
+            ...row,
+            canSubmit: openPeriodIds.has(row.evaluationId) && !row.completed,
+          })),
+      );
     }),
   );
 
@@ -1157,7 +1222,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
       }
       const student = await findStudent(db, req.userContext);
       if (!student) return res.status(403).json({ error: "A linked student record is required." });
-      const period = await dbGet(db, "SELECT * FROM faculty_evaluations WHERE id = ?", [evaluationId]);
+      const period = await dbGet(db, "SELECT * FROM faculty_evaluations WHERE id = ?", [
+        evaluationId,
+      ]);
       if (!period || !isOpen(period) || Number(period.questionnaireVersion || 0) < 1) {
         return res.status(409).json({ error: "This evaluation period is closed or unavailable." });
       }
@@ -1170,7 +1237,8 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
            AND o.academicYearId = ? AND o.semesterId = ? AND o.facultyId IS NOT NULL`,
         [subjectOfferingId, student.id, period.academicYearId, period.semesterId],
       );
-      if (!offering) return res.status(403).json({ error: "You are not enrolled in this faculty assignment." });
+      if (!offering)
+        return res.status(403).json({ error: "You are not enrolled in this faculty assignment." });
       const published = await loadPublishedQuestionnaire(db, period);
       const questions = published.questions.map((question) => ({
         id: question.questionId,
@@ -1178,7 +1246,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         questionType: question.questionType,
       }));
       if (!questions.length || !questions.some((question) => question.isRequired)) {
-        return res.status(409).json({ error: "This evaluation does not have a publishable questionnaire." });
+        return res
+          .status(409)
+          .json({ error: "This evaluation does not have a publishable questionnaire." });
       }
       const questionMap = new Map(questions.map((question) => [question.id, question]));
       const answerMap = new Map();
@@ -1192,15 +1262,23 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
           answerMap.has(answer.questionId) ||
           !questionMap.has(answer.questionId)
         ) {
-          return res.status(400).json({ error: "Each answer must have a unique active question and a rating from 1 to 5." });
+          return res.status(400).json({
+            error: "Each answer must have a unique active question and a rating from 1 to 5.",
+          });
         }
         answerMap.set(answer.questionId, answer.rating);
       }
       if (questions.some((question) => question.isRequired && !answerMap.has(question.id))) {
         return res.status(400).json({ error: "Answer every required evaluation question." });
       }
-      if (questions.some((question) => answerMap.has(question.id) && question.questionType !== "rating")) {
-        return res.status(400).json({ error: "An answer does not match the published question type." });
+      if (
+        questions.some(
+          (question) => answerMap.has(question.id) && question.questionType !== "rating",
+        )
+      ) {
+        return res
+          .status(400)
+          .json({ error: "An answer does not match the published question type." });
       }
 
       try {
@@ -1225,12 +1303,7 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
              JOIN enrollments e ON e.subjectOfferingId = o.id
              WHERE o.id = ? AND e.studentId = ? AND e.status = 'enrolled'
                AND o.academicYearId = ? AND o.semesterId = ? AND o.facultyId IS NOT NULL`,
-            [
-              subjectOfferingId,
-              student.id,
-              currentPeriod.academicYearId,
-              currentPeriod.semesterId,
-            ],
+            [subjectOfferingId, student.id, currentPeriod.academicYearId, currentPeriod.semesterId],
           );
           if (!currentOffering || currentOffering.facultyId !== offering.facultyId) {
             throw new EvaluationError(403, "You are not enrolled in this faculty assignment.");
@@ -1241,7 +1314,11 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
              WHERE evaluationId = ? AND studentId = ? AND subjectOfferingId = ?`,
             [evaluationId, student.id, subjectOfferingId],
           );
-          if (existing) throw new EvaluationError(409, "This faculty-subject evaluation was already submitted.");
+          if (existing)
+            throw new EvaluationError(
+              409,
+              "This faculty-subject evaluation was already submitted.",
+            );
           const responseId = crypto.randomUUID();
           await dbRun(
             db,
@@ -1277,7 +1354,7 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
         });
       } catch (error) {
         if (error instanceof EvaluationError) throw error;
-        if (String(error?.code || "").startsWith("SQLITE_CONSTRAINT")) {
+        if (isConstraintViolation(error)) {
           throw new EvaluationError(409, "This faculty-subject evaluation was already submitted.");
         }
         throw error;
@@ -1298,7 +1375,9 @@ export function registerFacultyEvaluationRoutes(app, db, { requireRole }) {
     "/api/evaluations/my-results",
     requireRole("faculty"),
     asyncRoute(async (req, res) => {
-      const faculty = await dbGet(db, "SELECT id FROM faculty WHERE userId = ?", [req.userContext.userId]);
+      const faculty = await dbGet(db, "SELECT id FROM faculty WHERE userId = ?", [
+        req.userContext.userId,
+      ]);
       if (!faculty) return res.status(403).json({ error: "A linked faculty record is required." });
       res.json(await loadEvaluationReport(db, { ...req.query, facultyId: faculty.id }));
     }),
